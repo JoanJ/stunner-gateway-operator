@@ -3,8 +3,11 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
+	"github.com/go-logr/logr"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -12,12 +15,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
-	gwapiv1a2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
 
-	stnrconfv1 "github.com/l7mp/stunner/pkg/apis/v1"
-
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
-	opdefault "github.com/l7mp/stunner-gateway-operator/pkg/config"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
 )
 
 func GetObjectKey(object client.Object) string {
@@ -46,23 +45,6 @@ func compareObjects(o1, o2 client.Object) bool {
 		o1.GetGeneration() == o2.GetGeneration()
 }
 
-// unpacks a stunner config
-func UnpackConfigMap(cm *corev1.ConfigMap) (stnrconfv1.StunnerConfig, error) {
-	conf := stnrconfv1.StunnerConfig{}
-
-	jsonConf, found := cm.Data[opdefault.DefaultStunnerdConfigfileName]
-	if !found {
-		return conf, fmt.Errorf("Error unpacking configmap data: %s not found",
-			opdefault.DefaultStunnerdConfigfileName)
-	}
-
-	if err := json.Unmarshal([]byte(jsonConf), &conf); err != nil {
-		return conf, err
-	}
-
-	return conf, nil
-}
-
 // DumpObject convers an object into a human-readable form for logging.
 func DumpObject(o client.Object) string {
 	// default dump
@@ -85,12 +67,6 @@ func DumpObject(o client.Object) string {
 			output = string(json)
 		}
 	case *stnrgwv1.UDPRoute:
-		if json, err := json.Marshal(strip(ro)); err != nil {
-			fmt.Printf("---------------ERROR-----------: %s\n", err)
-		} else {
-			output = string(json)
-		}
-	case *gwapiv1a2.UDPRoute:
 		if json, err := json.Marshal(strip(ro)); err != nil {
 			fmt.Printf("---------------ERROR-----------: %s\n", err)
 		} else {
@@ -122,12 +98,6 @@ func DumpObject(o client.Object) string {
 		}
 	case *stnrgwv1.Dataplane:
 		if json, err := json.Marshal(strip(ro)); err != nil {
-			fmt.Printf("---------------ERROR-----------: %s\n", err)
-		} else {
-			output = string(json)
-		}
-	case *corev1.ConfigMap:
-		if json, err := json.Marshal(strip(stripCM(ro))); err != nil {
 			fmt.Printf("---------------ERROR-----------: %s\n", err)
 		} else {
 			output = string(json)
@@ -191,47 +161,9 @@ func strip(o client.Object) client.Object {
 	return o
 }
 
-func stripCM(cm *corev1.ConfigMap) *corev1.ConfigMap {
-	// remove keys from the config
-	conf, err := UnpackConfigMap(cm)
-	if err != nil {
-		return cm
-	}
-
-	if _, ok := conf.Auth.Credentials["username"]; ok {
-		conf.Auth.Credentials["username"] = "-SECRET-"
-	}
-	if _, ok := conf.Auth.Credentials["password"]; ok {
-		conf.Auth.Credentials["password"] = "-SECRET-"
-	}
-	if _, ok := conf.Auth.Credentials["secret"]; ok {
-		conf.Auth.Credentials["secret"] = "-SECRET-"
-	}
-
-	for i := range conf.Listeners {
-		if conf.Listeners[i].Cert != "" {
-			conf.Listeners[i].Cert = "-SECRET-"
-		}
-		if conf.Listeners[i].Key != "" {
-			conf.Listeners[i].Key = "-SECRET-"
-		}
-	}
-
-	sc, err := json.Marshal(conf)
-	if err != nil {
-		return cm
-	}
-
-	cm.Data = map[string]string{
-		opdefault.DefaultStunnerdConfigfileName: string(sc),
-	}
-
-	return cm
-}
-
 // IsReferenceService returns true of the provided BackendRef points to a Service.
 func IsReferenceService(ref *stnrgwv1.BackendRef) bool {
-	// Group is the group of the referent. For example, “gateway.networking.k8s.io”. When
+	// Group is the group of the referent. For example, "gateway.networking.k8s.io". When
 	// unspecified or empty string, core API group is inferred.
 	if ref.Group != nil && *ref.Group != corev1.GroupName {
 		return false
@@ -259,10 +191,6 @@ func IsReferenceStaticService(ref *stnrgwv1.BackendRef) bool {
 
 // taken from redhat operator-utils: https://github.com/redhat-cop/operator-utils/blob/master/pkg/util/owner.go
 func IsOwner(owner, owned metav1.Object, kind string) bool {
-	// fmt.Println("-------------------------")
-	// fmt.Printf("%#v\n", owner)
-	// fmt.Printf("%#v\n", owned)
-	// fmt.Println("-------------------------")
 	for _, ownerRef := range owned.GetOwnerReferences() {
 		if ownerRef.Name == owner.GetName() && ownerRef.UID == owner.GetUID() &&
 			ownerRef.Kind == kind {
@@ -285,4 +213,45 @@ func MergeMetadata(a, b map[string]string) map[string]string {
 	}
 
 	return ret
+}
+
+// FormatManagedKeys renders the keys of the labels or annotations the operator adds into the
+// value of the managed-labels or managed-annotations annotation: sorted and comma-separated.
+func FormatManagedKeys(m map[string]string) string {
+	return strings.Join(slices.Sorted(maps.Keys(m)), ",")
+}
+
+// PruneManagedKeys deletes from m the keys the managed-labels or managed-annotations annotation
+// value old lists and new does not: the keys the operator added earlier and no longer adds. Keys
+// set by other actors are never listed, so they stay.
+func PruneManagedKeys(m map[string]string, old, new string) {
+	keep := strings.Split(new, ",")
+	for _, k := range strings.Split(old, ",") {
+		if !slices.Contains(keep, k) {
+			delete(m, k)
+		}
+	}
+}
+
+// FilterLabels returns a copy of in with any key in filter removed. Each removed key is logged
+// at V(1) so operators can confirm the filter is firing. The input map is not mutated. If either
+// in or filter is empty, the input is returned unchanged.
+func FilterLabels(in map[string]string, filter []string, log logr.Logger) map[string]string {
+	if len(in) == 0 || len(filter) == 0 {
+		return in
+	}
+	drop := make(map[string]struct{}, len(filter))
+	for _, k := range filter {
+		drop[k] = struct{}{}
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		if _, hit := drop[k]; hit {
+			log.V(1).Info("filtering label from propagation", "key", k, "value", v)
+			continue
+		}
+		out[k] = v
+	}
+
+	return out
 }

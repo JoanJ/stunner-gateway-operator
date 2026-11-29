@@ -5,9 +5,11 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	stnrconfv1 "github.com/l7mp/stunner/pkg/apis/v1"
+	stnrapiv2 "github.com/l7mp/stunner/v2/pkg/apis/v2"
 
-	"github.com/l7mp/stunner-gateway-operator/internal/store"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
+
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
 )
 
 var _ configRenderer = &authRenderer{}
@@ -18,7 +20,20 @@ func newAuthRenderer() configRenderer {
 	return &authRenderer{}
 }
 
-func (r *authRenderer) render(c *RenderContext, _ ...any) (stnrconfv1.Config, error) {
+func (r *authRenderer) render(c *RenderContext, _ ...any) (stnrapiv2.Config, error) {
+	// STUN-server mode: no TURN allocations, whatever credentials the GatewayConfig holds
+	if c.gwConf.Spec.STUNMode {
+		realm := stnrapiv2.DefaultRealm
+		if c.gwConf.Spec.Realm != nil {
+			realm = *c.gwConf.Spec.Realm
+		}
+		auth := stnrapiv2.AuthConfig{Name: stnrapiv2.DefaultAuthName, Realm: realm, Type: "none"}
+		if err := auth.Validate(); err != nil {
+			return nil, NewCriticalError(InvalidAuthConfig)
+		}
+		return &auth, nil
+	}
+
 	// external auth ref overrides inline refs
 	if c.gwConf.Spec.AuthRef != nil {
 		return r.renderExternalAuth(c)
@@ -27,13 +42,14 @@ func (r *authRenderer) render(c *RenderContext, _ ...any) (stnrconfv1.Config, er
 	return r.renderInlineAuth(c)
 }
 
-func (r *authRenderer) renderInlineAuth(c *RenderContext) (stnrconfv1.Config, error) {
-	realm := stnrconfv1.DefaultRealm
+func (r *authRenderer) renderInlineAuth(c *RenderContext) (stnrapiv2.Config, error) {
+	realm := stnrapiv2.DefaultRealm
 	if c.gwConf.Spec.Realm != nil {
 		realm = *c.gwConf.Spec.Realm
 	}
 
-	auth := stnrconfv1.AuthConfig{
+	auth := stnrapiv2.AuthConfig{
+		Name:        stnrapiv2.DefaultAuthName,
 		Realm:       realm,
 		Credentials: make(map[string]string),
 	}
@@ -44,7 +60,7 @@ func (r *authRenderer) renderInlineAuth(c *RenderContext) (stnrconfv1.Config, er
 	}
 
 	switch atype {
-	case stnrconfv1.AuthTypePlainText:
+	case stnrapiv2.AuthTypeStatic:
 		if c.gwConf.Spec.Username == nil || c.gwConf.Spec.Password == nil {
 			return nil, NewCriticalError(InvalidUsernamePassword)
 		}
@@ -52,7 +68,7 @@ func (r *authRenderer) renderInlineAuth(c *RenderContext) (stnrconfv1.Config, er
 		auth.Credentials["username"] = *c.gwConf.Spec.Username
 		auth.Credentials["password"] = *c.gwConf.Spec.Password
 
-	case stnrconfv1.AuthTypeLongTerm:
+	case stnrapiv2.AuthTypeEphemeral:
 		if c.gwConf.Spec.SharedSecret == nil {
 			return nil, NewCriticalError(InvalidSharedSecret)
 		}
@@ -72,16 +88,16 @@ func (r *authRenderer) renderInlineAuth(c *RenderContext) (stnrconfv1.Config, er
 	return &auth, nil
 }
 
-func (r *authRenderer) renderExternalAuth(c *RenderContext) (stnrconfv1.Config, error) {
+func (r *authRenderer) renderExternalAuth(c *RenderContext) (stnrapiv2.Config, error) {
 	gwConf := c.gwConf
-	// c.log.V(4).Info("renderExternalAuth", "gateway-config", store.GetObjectKey(gwConf))
 
-	realm := stnrconfv1.DefaultRealm
+	realm := stnrapiv2.DefaultRealm
 	if gwConf.Spec.Realm != nil {
 		realm = *gwConf.Spec.Realm
 	}
 
-	auth := stnrconfv1.AuthConfig{
+	auth := stnrapiv2.AuthConfig{
+		Name:        stnrapiv2.DefaultAuthName,
 		Realm:       realm,
 		Credentials: make(map[string]string),
 	}
@@ -120,7 +136,7 @@ func (r *authRenderer) renderExternalAuth(c *RenderContext) (stnrconfv1.Config, 
 	}
 
 	switch atype {
-	case stnrconfv1.AuthTypePlainText:
+	case stnrapiv2.AuthTypeStatic:
 		username, usernameOk := secret.Data["username"]
 		password, passwordOk := secret.Data["password"]
 
@@ -131,7 +147,7 @@ func (r *authRenderer) renderExternalAuth(c *RenderContext) (stnrconfv1.Config, 
 		auth.Credentials["username"] = string(username)
 		auth.Credentials["password"] = string(password)
 
-	case stnrconfv1.AuthTypeLongTerm:
+	case stnrapiv2.AuthTypeEphemeral:
 		sharedSecret, sharedSecretOk := secret.Data["secret"]
 		// accept long form
 		if !sharedSecretOk {
@@ -158,25 +174,53 @@ func (r *authRenderer) renderExternalAuth(c *RenderContext) (stnrconfv1.Config, 
 	return &auth, nil
 }
 
-func getAuthType(hint *string) (stnrconfv1.AuthType, error) {
-	authType := stnrconfv1.DefaultAuthType
+func getAuthType(hint *string) (stnrapiv2.AuthType, error) {
+	authType := stnrapiv2.DefaultAuthType
 	if hint != nil {
 		authType = *hint
 	}
 
-	// aliases
-	switch authType {
-	// plaintext
-	case "static", "plaintext":
-		authType = "plaintext"
-	case "ephemeral", "timewindowed", "longterm":
-		authType = "longterm"
-	}
-
-	atype, err := stnrconfv1.NewAuthType(authType)
+	atype, err := stnrapiv2.NewAuthType(authType)
 	if err != nil {
-		return stnrconfv1.AuthTypeNone, NewCriticalError(InvalidAuthType)
+		return stnrapiv2.AuthTypeNone, NewCriticalError(InvalidAuthType)
 	}
 
 	return atype, nil
+}
+
+// renderTunnelAuth renders the authentication policy the tunnel of a TURNRoute presents to the
+// upstream TURN server, named after the cluster of the route, from the Secret the route references:
+// the key "type", the optional keys "realm" and "lifetime", and every other key a credential. It
+// returns nil for any other route and for a TURNRoute referencing no Secret.
+func renderTunnelAuth(ro store.Route) (*stnrapiv2.AuthConfig, error) {
+	tr, ok := ro.(*stnrgwv1.TURNRoute)
+	if !ok || tr.Spec.Tunnel.AuthRef == nil {
+		return nil, nil
+	}
+	n, err := getSecretNameFromRef(tr.Spec.Tunnel.AuthRef, tr.GetNamespace())
+	if err != nil {
+		return nil, NewNonCriticalError(TunnelAuthNotFound)
+	}
+	secret := store.TunnelAuthSecrets.GetObject(n)
+	if secret == nil {
+		return nil, NewNonCriticalError(TunnelAuthNotFound)
+	}
+
+	auth := stnrapiv2.AuthConfig{Name: clusterName(ro), Credentials: map[string]string{}}
+	for k, v := range secret.Data {
+		switch k {
+		case "type":
+			auth.Type = string(v)
+		case "realm":
+			auth.Realm = string(v)
+		case "lifetime":
+			auth.Lifetime = string(v)
+		default:
+			auth.Credentials[k] = string(v)
+		}
+	}
+	if err := auth.Validate(); err != nil {
+		return nil, NewNonCriticalError(InvalidTunnelAuth)
+	}
+	return &auth, nil
 }

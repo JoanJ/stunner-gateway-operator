@@ -3,22 +3,25 @@ package event
 import (
 	"fmt"
 
-	stnrv1 "github.com/l7mp/stunner/pkg/apis/v1"
+	stnrapiv2 "github.com/l7mp/stunner/v2/pkg/apis/v2"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/l7mp/stunner-gateway-operator/internal/store"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
 )
 
 // render event
-type ConfigConf = []*stnrv1.StunnerConfig
+type ConfigConf = []*stnrapiv2.StunnerConfig
 type UpdateConf struct {
-	GatewayClasses *store.GatewayClassStore
-	Gateways       *store.GatewayStore
-	UDPRoutes      *store.UDPRouteStore
-	UDPRoutesV1A2  *store.UDPRouteStore
-	Services       *store.ServiceStore
-	ConfigMaps     *store.ConfigMapStore
-	Deployments    *store.DeploymentStore
-	DaemonSets     *store.DaemonSetStore
+	GatewayClasses store.Store
+	Gateways       store.Store
+	UDPRoutes      store.Store
+	UDPRoutesGwAPI store.Store
+	TCPRoutes      store.Store
+	TCPRoutesGwAPI store.Store
+	TURNRoutes     store.Store
+	Services       store.Store
+	Deployments    store.Store
+	DaemonSets     store.Store
 }
 
 type EventUpdate struct {
@@ -26,7 +29,7 @@ type EventUpdate struct {
 	UpsertQueue   UpdateConf
 	DeleteQueue   UpdateConf
 	ConfigQueue   ConfigConf
-	LicenseStatus stnrv1.LicenseStatus
+	LicenseStatus stnrapiv2.LicenseStatus
 	Generation    int
 	RequestAck    bool
 }
@@ -36,27 +39,31 @@ func NewEventUpdate(generation int) *EventUpdate {
 	return &EventUpdate{
 		Type: EventTypeUpdate,
 		UpsertQueue: UpdateConf{
-			GatewayClasses: store.NewGatewayClassStore(),
-			Gateways:       store.NewGatewayStore(),
-			UDPRoutes:      store.NewUDPRouteStore(),
-			UDPRoutesV1A2:  store.NewUDPRouteStore(),
-			Services:       store.NewServiceStore(),
-			ConfigMaps:     store.NewConfigMapStore(),
-			Deployments:    store.NewDeploymentStore(),
-			DaemonSets:     store.NewDaemonSetStore(),
+			GatewayClasses: store.NewStore(),
+			Gateways:       store.NewStore(),
+			UDPRoutes:      store.NewStore(),
+			UDPRoutesGwAPI: store.NewStore(),
+			TCPRoutes:      store.NewStore(),
+			TCPRoutesGwAPI: store.NewStore(),
+			TURNRoutes:     store.NewStore(),
+			Services:       store.NewStore(),
+			Deployments:    store.NewStore(),
+			DaemonSets:     store.NewStore(),
 		},
 		DeleteQueue: UpdateConf{
-			GatewayClasses: store.NewGatewayClassStore(),
-			Gateways:       store.NewGatewayStore(),
-			UDPRoutes:      store.NewUDPRouteStore(),
-			UDPRoutesV1A2:  store.NewUDPRouteStore(),
-			Services:       store.NewServiceStore(),
-			ConfigMaps:     store.NewConfigMapStore(),
-			Deployments:    store.NewDeploymentStore(),
-			DaemonSets:     store.NewDaemonSetStore(),
+			GatewayClasses: store.NewStore(),
+			Gateways:       store.NewStore(),
+			UDPRoutes:      store.NewStore(),
+			UDPRoutesGwAPI: store.NewStore(),
+			TCPRoutes:      store.NewStore(),
+			TCPRoutesGwAPI: store.NewStore(),
+			TURNRoutes:     store.NewStore(),
+			Services:       store.NewStore(),
+			Deployments:    store.NewStore(),
+			DaemonSets:     store.NewStore(),
 		},
-		ConfigQueue:   []*stnrv1.StunnerConfig{},
-		LicenseStatus: stnrv1.NewEmptyLicenseStatus(),
+		ConfigQueue:   []*stnrapiv2.StunnerConfig{},
+		LicenseStatus: stnrapiv2.NewEmptyLicenseStatus(),
 		Generation:    generation,
 		RequestAck:    false,
 	}
@@ -68,17 +75,21 @@ func (e *EventUpdate) GetType() EventType {
 
 func (e *EventUpdate) String() string {
 	return fmt.Sprintf("%s (gen: %d, ack: %t, license: %s): upsert-queue: gway-cls: %d, gway: %d, "+
-		"route: %d, routeV1A2: %d, svc: %d, confmap: %d, dp: %d, ds: %d / "+
-		"delete-queue: gway-cls: %d, gway: %d, route: %d, routeV1A2: %d, "+
-		"svc: %d, confmap: %d, dp: %d, ds: %d / config-queue: %d",
+		"udp-route: %d, udp-route-gwapi: %d, tcp-route: %d, tcp-route-gwapi: %d, turn-route: %d, "+
+		"svc: %d, dp: %d, ds: %d / "+
+		"delete-queue: gway-cls: %d, gway: %d, udp-route: %d, udp-route-gwapi: %d, "+
+		"tcp-route: %d, tcp-route-gwapi: %d, turn-route: %d, "+
+		"svc: %d, dp: %d, ds: %d / config-queue: %d",
 		e.Type.String(), e.Generation, e.RequestAck, e.LicenseStatus.String(),
 		e.UpsertQueue.GatewayClasses.Len(), e.UpsertQueue.Gateways.Len(),
-		e.UpsertQueue.UDPRoutes.Len(), e.UpsertQueue.UDPRoutesV1A2.Len(),
-		e.UpsertQueue.Services.Len(), e.UpsertQueue.ConfigMaps.Len(),
+		e.UpsertQueue.UDPRoutes.Len(), e.UpsertQueue.UDPRoutesGwAPI.Len(),
+		e.UpsertQueue.TCPRoutes.Len(), e.UpsertQueue.TCPRoutesGwAPI.Len(), e.UpsertQueue.TURNRoutes.Len(),
+		e.UpsertQueue.Services.Len(),
 		e.UpsertQueue.Deployments.Len(), e.UpsertQueue.DaemonSets.Len(),
 		e.DeleteQueue.GatewayClasses.Len(), e.DeleteQueue.Gateways.Len(),
-		e.DeleteQueue.UDPRoutes.Len(), e.DeleteQueue.UDPRoutesV1A2.Len(),
-		e.DeleteQueue.Services.Len(), e.DeleteQueue.ConfigMaps.Len(),
+		e.DeleteQueue.UDPRoutes.Len(), e.DeleteQueue.UDPRoutesGwAPI.Len(),
+		e.DeleteQueue.TCPRoutes.Len(), e.DeleteQueue.TCPRoutesGwAPI.Len(), e.DeleteQueue.TURNRoutes.Len(),
+		e.DeleteQueue.Services.Len(),
 		e.DeleteQueue.Deployments.Len(), e.DeleteQueue.DaemonSets.Len(),
 		len(e.ConfigQueue))
 }
@@ -89,28 +100,32 @@ func (e *EventUpdate) DeepCopy() *EventUpdate {
 	u := NewEventUpdate(e.Generation)
 
 	q := e.UpsertQueue
-	u.UpsertQueue.GatewayClasses = q.GatewayClasses.DeepCopy()
-	u.UpsertQueue.Gateways = q.Gateways.DeepCopy()
-	u.UpsertQueue.UDPRoutes = q.UDPRoutes.DeepCopy()
-	u.UpsertQueue.UDPRoutesV1A2 = q.UDPRoutesV1A2.DeepCopy()
-	u.UpsertQueue.Services = q.Services.DeepCopy()
-	u.UpsertQueue.ConfigMaps = q.ConfigMaps.DeepCopy()
-	u.UpsertQueue.Deployments = q.Deployments.DeepCopy()
-	u.UpsertQueue.DaemonSets = q.DaemonSets.DeepCopy()
+	u.UpsertQueue.GatewayClasses = deepCopyStore(q.GatewayClasses)
+	u.UpsertQueue.Gateways = deepCopyStore(q.Gateways)
+	u.UpsertQueue.UDPRoutes = deepCopyStore(q.UDPRoutes)
+	u.UpsertQueue.UDPRoutesGwAPI = deepCopyStore(q.UDPRoutesGwAPI)
+	u.UpsertQueue.TCPRoutes = deepCopyStore(q.TCPRoutes)
+	u.UpsertQueue.TCPRoutesGwAPI = deepCopyStore(q.TCPRoutesGwAPI)
+	u.UpsertQueue.TURNRoutes = deepCopyStore(q.TURNRoutes)
+	u.UpsertQueue.Services = deepCopyStore(q.Services)
+	u.UpsertQueue.Deployments = deepCopyStore(q.Deployments)
+	u.UpsertQueue.DaemonSets = deepCopyStore(q.DaemonSets)
 
 	q = e.DeleteQueue
-	u.DeleteQueue.GatewayClasses = q.GatewayClasses.DeepCopy()
-	u.DeleteQueue.Gateways = q.Gateways.DeepCopy()
-	u.DeleteQueue.UDPRoutes = q.UDPRoutes.DeepCopy()
-	u.DeleteQueue.UDPRoutesV1A2 = q.UDPRoutesV1A2.DeepCopy()
-	u.DeleteQueue.Services = q.Services.DeepCopy()
-	u.DeleteQueue.ConfigMaps = q.ConfigMaps.DeepCopy()
-	u.DeleteQueue.Deployments = q.Deployments.DeepCopy()
-	u.DeleteQueue.DaemonSets = q.DaemonSets.DeepCopy()
+	u.DeleteQueue.GatewayClasses = deepCopyStore(q.GatewayClasses)
+	u.DeleteQueue.Gateways = deepCopyStore(q.Gateways)
+	u.DeleteQueue.UDPRoutes = deepCopyStore(q.UDPRoutes)
+	u.DeleteQueue.UDPRoutesGwAPI = deepCopyStore(q.UDPRoutesGwAPI)
+	u.DeleteQueue.TCPRoutes = deepCopyStore(q.TCPRoutes)
+	u.DeleteQueue.TCPRoutesGwAPI = deepCopyStore(q.TCPRoutesGwAPI)
+	u.DeleteQueue.TURNRoutes = deepCopyStore(q.TURNRoutes)
+	u.DeleteQueue.Services = deepCopyStore(q.Services)
+	u.DeleteQueue.Deployments = deepCopyStore(q.Deployments)
+	u.DeleteQueue.DaemonSets = deepCopyStore(q.DaemonSets)
 
 	u.LicenseStatus = e.LicenseStatus
 
-	u.ConfigQueue = make([]*stnrv1.StunnerConfig, len(e.ConfigQueue))
+	u.ConfigQueue = make([]*stnrapiv2.StunnerConfig, len(e.ConfigQueue))
 	copy(u.ConfigQueue, e.ConfigQueue)
 
 	return u
@@ -124,4 +139,17 @@ func (e *EventUpdate) GetRequestAck() bool {
 // RequestAck asks the updater to send an acknowledgement.
 func (e *EventUpdate) SetRequestAck(b bool) {
 	e.RequestAck = b
+}
+
+func deepCopyStore(s store.Store) store.Store {
+	ret := store.NewStore()
+	for _, o := range s.Objects() {
+		copy, ok := o.DeepCopyObject().(client.Object)
+		if !ok {
+			panic(fmt.Sprintf("cannot deepcopy object %T", o))
+		}
+		ret.Upsert(copy)
+	}
+
+	return ret
 }

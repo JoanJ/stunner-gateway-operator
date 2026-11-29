@@ -19,15 +19,40 @@ import (
 
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
-	"github.com/l7mp/stunner-gateway-operator/internal/config"
-	"github.com/l7mp/stunner-gateway-operator/internal/event"
-	"github.com/l7mp/stunner-gateway-operator/internal/store"
-	"github.com/l7mp/stunner-gateway-operator/internal/testutils"
-	opdefault "github.com/l7mp/stunner-gateway-operator/pkg/config"
-	stnrconfv1 "github.com/l7mp/stunner/pkg/apis/v1"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/config"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/event"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/testutils"
+	opdefault "github.com/l7mp/stunner-gateway-operator/v2/pkg/config"
+	stnrapiv2 "github.com/l7mp/stunner/v2/pkg/apis/v2"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
 )
+
+func TestCDSServerURI(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "empty host, default port", in: ":13478", want: "http://:13478"},
+		{name: "ipv4 host:port", in: "1.2.3.4:8080", want: "http://1.2.3.4:8080"},
+		{name: "ipv4 no port defaults", in: "1.2.3.4", want: "http://1.2.3.4:13478"},
+		{name: "hostname:port", in: "stunner-config-discovery.default.svc:8080",
+			want: "http://stunner-config-discovery.default.svc:8080"},
+		{name: "hostname no port defaults", in: "stunner-config-discovery",
+			want: "http://stunner-config-discovery:13478"},
+		{name: "bare ipv6 brackets and defaults port", in: "2600:1f14:1e98:4505:14dc::9",
+			want: "http://[2600:1f14:1e98:4505:14dc::9]:13478"},
+		{name: "bracketed ipv6 host:port", in: "[2600:1f14:1e98:4505:14dc::9]:13478",
+			want: "http://[2600:1f14:1e98:4505:14dc::9]:13478"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, cdsServerURI(tc.in), "cds uri")
+		})
+	}
+}
 
 func TestRenderDataplaneUtil(t *testing.T) {
 	renderTester(t, []renderTestConfig{
@@ -159,7 +184,12 @@ func TestRenderDataplaneUtil(t *testing.T) {
 				}
 				assert.Equal(t, probe, *container.ReadinessProbe, "container 1 - readiness probe")
 
-				assert.Len(t, container.Env, 5, "container 1 - env len")
+				assert.Len(t, container.Env, 7, "container 1 - env len")
+				podAddrsFieldSelector := corev1.ObjectFieldSelector{FieldPath: "status.podIPs"}
+				podAddrsEnvVarSource := corev1.EnvVarSource{FieldRef: &podAddrsFieldSelector}
+				assert.Contains(t, container.Env,
+					corev1.EnvVar{Name: stnrapiv2.DefaultEnvVarAddrs, ValueFrom: &podAddrsEnvVarSource},
+					"container 1 - env: addrs")
 				podAddrFieldSelector := corev1.ObjectFieldSelector{FieldPath: "status.podIP"}
 				podAddrEnvVarSource := corev1.EnvVarSource{FieldRef: &podAddrFieldSelector}
 				assert.Contains(t, container.Env,
@@ -167,14 +197,14 @@ func TestRenderDataplaneUtil(t *testing.T) {
 					"container 1 - env: addr")
 				nodeNameFieldSelector := corev1.ObjectFieldSelector{FieldPath: "spec.nodeName"}
 				nodeNameEnvVarSource := corev1.EnvVarSource{FieldRef: &nodeNameFieldSelector}
-				assert.Contains(t, container.Env, corev1.EnvVar{Name: stnrconfv1.DefaultEnvVarNodeName,
+				assert.Contains(t, container.Env, corev1.EnvVar{Name: stnrapiv2.DefaultEnvVarNodeName,
 					ValueFrom: &nodeNameEnvVarSource}, "container 1 - env: nodename")
-				assert.Contains(t, container.Env, corev1.EnvVar{Name: stnrconfv1.DefaultEnvVarName,
+				assert.Contains(t, container.Env, corev1.EnvVar{Name: stnrapiv2.DefaultEnvVarName,
 					Value: gw.GetName()}, "container 1 - env: name")
-				assert.Contains(t, container.Env, corev1.EnvVar{Name: stnrconfv1.DefaultEnvVarNamespace,
+				assert.Contains(t, container.Env, corev1.EnvVar{Name: stnrapiv2.DefaultEnvVarNamespace,
 					Value: gw.GetNamespace()}, "container 1 - env: namespace")
 				cdsAddr := &url.URL{Scheme: "http", Host: config.ConfigDiscoveryAddress}
-				assert.Contains(t, container.Env, corev1.EnvVar{Name: stnrconfv1.DefaultEnvVarConfigOrigin,
+				assert.Contains(t, container.Env, corev1.EnvVar{Name: stnrapiv2.DefaultEnvVarConfigOrigin,
 					Value: cdsAddr.String()}, "container 1 - env: origin")
 
 				// remainder
@@ -194,8 +224,9 @@ func TestRenderDataplaneUtil(t *testing.T) {
 			prep: func(c *renderTestConfig) {
 				dp := c.dps[0].DeepCopy()
 				dp.Spec.DisableHealthCheck = true
-				dp.Spec.EnableMetricsEnpoint = true
+				dp.Spec.EnableMetricsEndpoint = true
 				dp.Spec.HostNetwork = false
+				dp.Spec.PriorityClassName = "stunner-critical"
 				dp.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{
 					Name: "testpullsecret1",
 				}, {
@@ -342,6 +373,7 @@ func TestRenderDataplaneUtil(t *testing.T) {
 				assert.Len(t, podSpec.ImagePullSecrets, 2, "image pull secrets len")
 				assert.Equal(t, "testpullsecret1", podSpec.ImagePullSecrets[0].Name, "image pull secret 1")
 				assert.Equal(t, "testpullsecret2", podSpec.ImagePullSecrets[1].Name, "image pull secret 2")
+				assert.Equal(t, "stunner-critical", podSpec.PriorityClassName, "priority class")
 				assert.Len(t, podSpec.TopologySpreadConstraints, 2, "topopology spread constraints len")
 				assert.Equal(t, int32(12), podSpec.TopologySpreadConstraints[0].MaxSkew, "topopology spread constraints 1")
 				assert.Equal(t, int32(21), podSpec.TopologySpreadConstraints[1].MaxSkew, "topopology spread constraints 2")
@@ -364,7 +396,7 @@ func TestRenderDataplaneUtil(t *testing.T) {
 				})
 				gw.SetAnnotations(map[string]string{
 					"stunner.l7mp.io/related-gateway-name": "dummy-ns/dummy-name", // will be overwritten on the deployment/pod
-					"valid-gw-ann":                         "valid-gw-ann-value",  // will appear on the deployment/pod
+					"valid-gw-ann":                         "valid-gw-ann-value",  // will not appear on the deployment/pod
 				})
 				c.gws = []gwapiv1.Gateway{*gw}
 			},
@@ -416,7 +448,7 @@ func TestRenderDataplaneUtil(t *testing.T) {
 				assert.Equal(t, "valid-gw-label-value", v, "copied gw label value")
 
 				as := deploy.GetAnnotations()
-				assert.Len(t, as, 2, "annotations len")
+				assert.Len(t, as, 1, "annotations len")
 
 				// mandatory annotations
 				gwName, ok := as[opdefault.RelatedGatewayKey]
@@ -424,10 +456,9 @@ func TestRenderDataplaneUtil(t *testing.T) {
 				// annotation is gw-namespace/gw-name
 				assert.Equal(t, store.GetObjectKey(gw), gwName, "related-gateway annotation")
 
-				// optional annotations
-				a, ok := as["valid-gw-ann"]
-				assert.True(t, ok, "annotations: valid gw ann")
-				assert.Equal(t, "valid-gw-ann-value", a, "valid gateway annotation value")
+				// gateway annotations are not copied
+				_, ok = as["valid-gw-ann"]
+				assert.False(t, ok, "annotations: valid gw ann")
 
 				// check the label selector
 				labelSelector := deploy.Spec.Selector
@@ -472,6 +503,85 @@ func TestRenderDataplaneUtil(t *testing.T) {
 				assert.True(t, ok, "annotations: related gw")
 				// annotation is gw-namespace/gw-name
 				assert.Equal(t, store.GetObjectKey(gw), gwName, "related-gateway annotation")
+			},
+		},
+	})
+}
+
+func TestRenderDataplaneContainerEnv(t *testing.T) {
+	renderTester(t, []renderTestConfig{
+		{
+			name: "the default pull policy",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:  []gwapiv1.Gateway{testutils.TestGw},
+			dps:  []stnrgwv1.Dataplane{testutils.TestDataplane},
+			prep: func(c *renderTestConfig) {
+				dp := testutils.TestDataplane.DeepCopy()
+				dp.Spec.ImagePullPolicy = nil
+				c.dps = []stnrgwv1.Dataplane{*dp}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, gws: store.NewGatewayStore(), log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+				c.update = event.NewEventUpdate(0)
+				c.gws.ResetGateways(r.getGateways4Class(c))
+
+				obj, err := r.generateDataplane(c)
+				assert.NoError(t, err, "create deployment")
+				deploy, ok := obj.(*appv1.Deployment)
+				assert.True(t, ok, "deployment cast")
+
+				container := deploy.Spec.Template.Spec.Containers[0]
+				assert.Equal(t, corev1.PullPolicy(""), container.ImagePullPolicy,
+					"pull policy left to the API default")
+			},
+		},
+		{
+			name: "env and envFrom",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:  []gwapiv1.Gateway{testutils.TestGw},
+			dps:  []stnrgwv1.Dataplane{testutils.TestDataplane},
+			prep: func(c *renderTestConfig) {
+				dp := testutils.TestDataplane.DeepCopy()
+				dp.Spec.Env = []corev1.EnvVar{{Name: "EXTRA", Value: "extra-value"}}
+				dp.Spec.EnvFrom = []corev1.EnvFromSource{{
+					ConfigMapRef: &corev1.ConfigMapEnvSource{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "dataplane-env"},
+					},
+				}}
+				c.dps = []stnrgwv1.Dataplane{*dp}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, gws: store.NewGatewayStore(), log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+				c.update = event.NewEventUpdate(0)
+				c.gws.ResetGateways(r.getGateways4Class(c))
+
+				obj, err := r.generateDataplane(c)
+				assert.NoError(t, err, "create deployment")
+				deploy, ok := obj.(*appv1.Deployment)
+				assert.True(t, ok, "deployment cast")
+
+				container := deploy.Spec.Template.Spec.Containers[0]
+				assert.Contains(t, container.Env, corev1.EnvVar{Name: "EXTRA", Value: "extra-value"},
+					"dataplane env appended")
+				assert.Contains(t, container.Env, corev1.EnvVar{
+					Name:  stnrapiv2.DefaultEnvVarName,
+					Value: testutils.TestGw.GetName(),
+				}, "operator env kept")
+				assert.Equal(t, []corev1.EnvFromSource{{
+					ConfigMapRef: &corev1.ConfigMapEnvSource{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "dataplane-env"},
+					},
+				}}, container.EnvFrom, "dataplane envFrom")
 			},
 		},
 	})

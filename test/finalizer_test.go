@@ -39,48 +39,46 @@ import (
 
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
-	"github.com/l7mp/stunner-gateway-operator/internal/config"
-	"github.com/l7mp/stunner-gateway-operator/internal/store"
-	"github.com/l7mp/stunner-gateway-operator/internal/testutils"
-	opdefault "github.com/l7mp/stunner-gateway-operator/pkg/config"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/config"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/testutils"
+	opdefault "github.com/l7mp/stunner-gateway-operator/v2/pkg/config"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
-	stnrv1 "github.com/l7mp/stunner/pkg/apis/v1"
-	cdsclient "github.com/l7mp/stunner/pkg/config/client"
-	"github.com/l7mp/stunner/pkg/logger"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
+	stnrapiv2 "github.com/l7mp/stunner/v2/pkg/apis/v2"
+	cdsclient "github.com/l7mp/stunner/v2/pkg/config/client"
+	"github.com/l7mp/stunner/v2/pkg/logger"
 )
 
 func testFinalizer() {
 	// SINGLE GATEWAY
 	Context("When creating a minimal set of API resources", Ordered, Label("managed"), func() {
-		var conf *stnrv1.StunnerConfig
+		var conf *stnrapiv2.StunnerConfig
 		var clientCtx context.Context
 		var clientCancel context.CancelFunc
-		var ch chan *stnrv1.StunnerConfig
+		var ch chan *stnrapiv2.StunnerConfig
 		var cdsClient cdsclient.Client
 
 		BeforeAll(func() {
-			config.EnableEndpointDiscovery = true
 			config.EnableRelayToClusterIP = true
 
 			clientCtx, clientCancel = context.WithCancel(context.Background())
-			ch = make(chan *stnrv1.StunnerConfig, 128)
+			ch = make(chan *stnrapiv2.StunnerConfig, 128)
 			var err error
-			cdsClient, err = cdsclient.New(cdsServerAddr, "testnamespace/gateway-1", "",
+			cdsClient, err = cdsclient.New(cdsServerAddr, "testnamespace/gateway-1", nil,
 				logger.NewLoggerFactory(stunnerLogLevel))
 			Expect(err).Should(Succeed())
 			Expect(cdsClient.Watch(clientCtx, ch, false)).Should(Succeed())
 		})
 
 		AfterAll(func() {
-			config.EnableEndpointDiscovery = opdefault.DefaultEnableEndpointDiscovery
 			config.EnableRelayToClusterIP = opdefault.DefaultEnableRelayToClusterIP
 			clientCancel()
-			close(ch)
+			// do not close ch: the watcher may deliver an in-flight config after the
+			// cancel and would panic on a closed channel
 		})
 
 		It("should survive loading a minimal config", func() {
-			// switch EDS on
 			createOrUpdateGatewayClass(ctx, k8sClient, testGwClass, nil)
 			createOrUpdateGatewayConfig(ctx, k8sClient, testGwConfig, nil)
 			createOrUpdateGateway(ctx, k8sClient, testGw, nil)
@@ -217,8 +215,8 @@ func testFinalizer() {
 			createOrUpdateService(ctx, k8sClient, testSvc, nil)
 
 			ctrl.Log.Info("trying to load STUNner config")
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
-				if len(c.Clusters) == 1 && len(c.Clusters[0].Endpoints) == 5 {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
+				if len(c.Clusters) == 1 && len(c.Clusters[0].Endpoints) == 2 {
 					conf = c
 					return true
 				}
@@ -236,10 +234,11 @@ func testFinalizer() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-udp"))
-			Expect(l.Protocol).Should(Equal("TURN-UDP"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(1))
-			Expect(l.Routes).To(HaveLen(1))
-			Expect(l.Routes[0]).Should(Equal("testnamespace/udproute-ok"))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(1))
+			Expect(serverOf(conf, l).Clusters[0]).Should(Equal("testnamespace/udproute-ok/udp"))
 
 			l = conf.Listeners[1]
 			if l.Name != "testnamespace/gateway-1/gateway-1-listener-tcp" {
@@ -247,21 +246,22 @@ func testFinalizer() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-tcp"))
-			Expect(l.Protocol).Should(Equal("TURN-TCP"))
+			Expect(l.Protocol).Should(Equal("TCP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(2))
-			Expect(l.Routes).Should(BeEmpty())
+			Expect(serverOf(conf, l).Clusters).Should(BeEmpty())
 
 			Expect(conf.Clusters).To(HaveLen(1))
 
 			c := conf.Clusters[0]
 
-			Expect(c.Name).Should(Equal("testnamespace/udproute-ok"))
+			Expect(c.Name).Should(Equal("testnamespace/udproute-ok/udp"))
 			Expect(c.Type).Should(Equal("STATIC"))
-			Expect(c.Endpoints).To(HaveLen(5))
+			Expect(c.Endpoints).To(HaveLen(2))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.4"))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.5"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.6"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.7"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.6"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.7"))
 		})
 
 		It("should set the Route status", func() {
@@ -341,11 +341,11 @@ func testFinalizer() {
 			Expect(svc).NotTo(BeNil(), "Deployment rendered")
 		})
 
-		It("should should be possible to run the finalizer sequence", func() {
+		It("should be possible to run the finalizer sequence", func() {
 			opCancel()
 		})
 
-		It("should should invalidate the GatewayClass status", func() {
+		It("should invalidate the GatewayClass status", func() {
 			gc := &gwapiv1.GatewayClass{}
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&testutils.TestGwClass), gc)
@@ -358,7 +358,7 @@ func testFinalizer() {
 			}, timeout, interval).Should(BeTrue())
 		})
 
-		It("should should invalidate the Gateway status", func() {
+		It("should invalidate the Gateway status", func() {
 			gw := &gwapiv1.Gateway{}
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&testutils.TestGw), gw)
@@ -431,7 +431,7 @@ func testFinalizer() {
 			Expect(s.Reason).Should(Equal(string(gwapiv1.ListenerReasonNoConflicts)))
 		})
 
-		It("should should invalidate the UDPRoute status", func() {
+		It("should invalidate the UDPRoute status", func() {
 			ro := &stnrgwv1.UDPRoute{}
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&testutils.TestUDPRoute), ro)
@@ -470,7 +470,7 @@ func testFinalizer() {
 			Expect(s.Status).Should(Equal(metav1.ConditionTrue))
 		})
 
-		It("should should remove the Deployment for the Gateway status", func() {
+		It("should remove the Deployment of the Gateway", func() {
 			lookupKey := store.GetNamespacedName(testGw)
 			deploy := &appv1.Deployment{}
 
@@ -481,7 +481,7 @@ func testFinalizer() {
 			}, timeout, interval).Should(BeTrue())
 		})
 
-		It("should should remove the LB service for the Gateway status", func() {
+		It("should remove the LB service of the Gateway", func() {
 			lookupKey := store.GetNamespacedName(testGw)
 			svc := &corev1.Service{}
 
@@ -505,13 +505,9 @@ func testFinalizer() {
 			ctrl.Log.Info("deleting Route")
 			Expect(k8sClient.Delete(ctx, testUDPRoute)).Should(Succeed())
 
-			// ctrl.Log.Info("deleting Endpoints")
-			// Expect(k8sClient.Delete(ctx, testEndpoint)).Should(Succeed())
-
 			ctrl.Log.Info("deleting Dataplane")
 			Expect(k8sClient.Delete(ctx, testDataplane)).Should(Succeed())
 
-			config.EnableEndpointDiscovery = opdefault.DefaultEnableEndpointDiscovery
 			config.EnableRelayToClusterIP = opdefault.DefaultEnableRelayToClusterIP
 		})
 	})

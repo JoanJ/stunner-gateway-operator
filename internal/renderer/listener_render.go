@@ -1,6 +1,7 @@
 package renderer
 
 import (
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 
@@ -9,46 +10,37 @@ import (
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/go-logr/logr"
-	stnrconfv1 "github.com/l7mp/stunner/pkg/apis/v1"
+	stnrapiv2 "github.com/l7mp/stunner/v2/pkg/apis/v2"
 
-	"github.com/l7mp/stunner-gateway-operator/internal/store"
-
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
-	opdefault "github.com/l7mp/stunner-gateway-operator/pkg/config"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
 )
 
 func stnrListenerName(gw *gwapiv1.Gateway, l *gwapiv1.Listener) string {
 	return fmt.Sprintf("%s/%s", store.GetObjectKey(gw), string(l.Name))
 }
 
-var _ configRenderer = &listenerRenderer{}
+var _ listenerRenderer = &defaultListenerRenderer{}
 
-type listenerRenderer struct{ log logr.Logger }
+type defaultListenerRenderer struct{ log logr.Logger }
 
-func newListenerRenderer(log logr.Logger) configRenderer {
-	return &listenerRenderer{log: log}
+func newListenerRenderer(log logr.Logger) listenerRenderer {
+	return &defaultListenerRenderer{log: log}
 }
 
-func (r *listenerRenderer) render(c *RenderContext, args ...any) (stnrconfv1.Config, error) {
+// renderListener renders a Gateway listener into a dataplane listener feeding the server named
+// after the listener.
+func (r *defaultListenerRenderer) renderListener(c *RenderContext, l *gwapiv1.Listener, rs []store.Route, ap gwAddrPort, targetPorts map[string]int) (*stnrapiv2.ListenerConfig, error) {
 	if c.gws.Len() != 1 {
-		return nil, fmt.Errorf("Internal error: Invalid call to listenerRender with %d gws", c.gws.Len())
+		return nil, fmt.Errorf("Internal error: Invalid call to renderListener with %d gws", c.gws.Len())
 	}
+
 	gw := c.gws.GetFirst()
 	gwConf := c.gwConf
-
-	// rest of the arguments are of type any
-	if len(args) != 4 {
-		return nil, fmt.Errorf("Internal error: Invalid call to listenerRender with args %v", args)
-	}
-	l := args[0].(*gwapiv1.Listener)
-	rs := args[1].([]*stnrgwv1.UDPRoute)
-	ap := args[2].(gwAddrPort)
-	targetPorts := args[3].(map[string]int)
 
 	r.log.V(6).Info("renderListener", "gateway", store.GetObjectKey(gw), "gateway-config",
 		store.GetObjectKey(gwConf), "listener", l.Name, "route number", len(rs), "public-addr", ap.String())
 
-	proto, err := getProtocol(l.Protocol)
+	proto, _, err := getProtocol(l.Protocol)
 	if err != nil {
 		return nil, err
 	}
@@ -60,10 +52,11 @@ func (r *listenerRenderer) render(c *RenderContext, args ...any) (stnrconfv1.Con
 		}
 	}
 
-	lc := stnrconfv1.ListenerConfig{
-		Name:     stnrListenerName(gw, l),
+	name := stnrListenerName(gw, l)
+	lc := stnrapiv2.ListenerConfig{
+		Name:     name,
 		Protocol: proto.String(),
-		Addr:     opdefault.DefaultSTUNnerAddressEnvVarName, // $STUNNER_ADDR, will be filled in from the pod environment
+		Servers:  []string{name},
 		Port:     port,
 	}
 
@@ -73,19 +66,22 @@ func (r *listenerRenderer) render(c *RenderContext, args ...any) (stnrconfv1.Con
 		lc.PublicPort = ap.port
 	}
 
-	if cert, key, ok := r.getTLS(gw, l); ok {
-		lc.Cert = cert
-		lc.Key = key
+	cert, key, ok, err := r.getTLS(gw, l)
+	if err != nil {
+		return nil, err
 	}
 
-	for _, r := range rs {
-		lc.Routes = append(lc.Routes, store.GetObjectKey(r))
+	if ok {
+		lc.TLS = &stnrapiv2.TLSConfig{Cert: cert, Key: key}
 	}
 
 	// remove cert/key from dump
 	tmp := lc
-	tmp.Cert = "<SECRET>"
-	tmp.Key = "<SECRET>"
+	if lc.TLS != nil {
+		t := *lc.TLS
+		t.Cert, t.Key = "<SECRET>", "<SECRET>"
+		tmp.TLS = &t
+	}
 
 	r.log.V(2).Info("Finished rendering listener config", "gateway", store.GetObjectKey(gw), "gateway-config",
 		store.GetObjectKey(gwConf), "listener", l.Name, "route number", len(rs), "result",
@@ -94,21 +90,22 @@ func (r *listenerRenderer) render(c *RenderContext, args ...any) (stnrconfv1.Con
 	return &lc, nil
 }
 
-func (r *listenerRenderer) getTLS(gw *gwapiv1.Gateway, l *gwapiv1.Listener) (string, string, bool) {
-	proto, err := getProtocol(l.Protocol)
+func (r *defaultListenerRenderer) getTLS(gw *gwapiv1.Gateway, l *gwapiv1.Listener) (string, string, bool, error) {
+	proto, _, err := getProtocol(l.Protocol)
 	if err != nil {
-		return "", "", false
+		return "", "", false, nil
 	}
 
+	if proto != stnrapiv2.ProtocolTLS && proto != stnrapiv2.ProtocolDTLS {
+		return "", "", false, nil
+	}
+
+	// a TLS or DTLS listener terminates TLS, so it needs a certificate
 	if l.TLS == nil || (l.TLS.Mode != nil && *l.TLS.Mode != gwapiv1.TLSModeTerminate) ||
-		(proto != stnrconfv1.ListenerProtocolTURNTLS && proto != stnrconfv1.ListenerProtocolTURNDTLS) {
-		return "", "", false
-	}
-
-	if len(l.TLS.CertificateRefs) == 0 {
-		r.log.Info("No certificate reference found in Gateway listener", "gateway", store.GetObjectKey(gw),
-			"listener", l.Name)
-		return "", "", false
+		len(l.TLS.CertificateRefs) == 0 {
+		r.log.Info("No certificate reference found in a TLS mode Terminate Gateway listener",
+			"gateway", store.GetObjectKey(gw), "listener", l.Name)
+		return "", "", false, NewNonCriticalError(InvalidCertificateRef)
 	}
 
 	if len(l.TLS.CertificateRefs) > 1 {
@@ -117,7 +114,6 @@ func (r *listenerRenderer) getTLS(gw *gwapiv1.Gateway, l *gwapiv1.Listener) (str
 	}
 
 	for _, ref := range l.TLS.CertificateRefs {
-		ref := ref
 
 		n, err := getSecretNameFromRef(&ref, gw.GetNamespace())
 		if err != nil {
@@ -162,34 +158,43 @@ func (r *listenerRenderer) getTLS(gw *gwapiv1.Gateway, l *gwapiv1.Listener) (str
 			continue
 		}
 
+		// stunnerd refuses a pair that does not parse
+		if _, err := tls.X509KeyPair(cert, key); err != nil {
+			r.log.Info("Invalid cert/key pair in Secret", "gateway", store.GetObjectKey(gw),
+				"listener", l.Name, "secret", n.String(), "error", err.Error())
+			continue
+		}
+
 		return base64.StdEncoding.EncodeToString(cert),
-			base64.StdEncoding.EncodeToString(key), true
+			base64.StdEncoding.EncodeToString(key), true, nil
 	}
 
-	return "", "", false
+	return "", "", false, NewNonCriticalError(InvalidCertificateRef)
 }
 
-// normalize protocol aliases
-func getProtocol(proto gwapiv1.ProtocolType) (stnrconfv1.ListenerProtocol, error) {
-	protocol := string(proto)
-	switch protocol {
-	case "UDP":
-		protocol = "TURN-UDP" // v0.16: resolves to TURN-UDP
-
-	case "TCP":
-		protocol = "TURN-TCP" // v0.16: resolves to TURN-TCP
-
-	case "TLS":
-		protocol = "TURN-TLS" // v0.16: resolves to TURN-TLS
-
-	case "DTLS":
-		protocol = "TURN-DTLS" // v0.16: resolves to TURN-DTLS
-	}
-
-	ret, err := stnrconfv1.NewListenerProtocol(protocol)
+// getProtocol parses the protocol of a Gateway listener into the protocol of its dataplane listener
+// and the type of the server the listener feeds: TURN-* is a TURN server over the transport
+// underneath, a plain UDP, TCP, TLS or DTLS an L4 server, and SRT an SRT server over UDP.
+func getProtocol(proto gwapiv1.ProtocolType) (stnrapiv2.Protocol, stnrapiv2.ServerType, error) {
+	p, err := stnrapiv2.NewProtocol(string(proto))
 	if err != nil {
-		return ret, NewNonCriticalError(InvalidProtocol)
+		return stnrapiv2.ProtocolUnknown, stnrapiv2.ServerTypeUnknown, NewNonCriticalError(InvalidProtocol)
 	}
 
-	return ret, nil
+	switch p {
+	case stnrapiv2.ProtocolUDP, stnrapiv2.ProtocolTCP, stnrapiv2.ProtocolTLS, stnrapiv2.ProtocolDTLS:
+		return p, stnrapiv2.ServerTypeL4, nil
+	case stnrapiv2.ProtocolTURNUDP:
+		return stnrapiv2.ProtocolUDP, stnrapiv2.ServerTypeTURN, nil
+	case stnrapiv2.ProtocolTURNTCP:
+		return stnrapiv2.ProtocolTCP, stnrapiv2.ServerTypeTURN, nil
+	case stnrapiv2.ProtocolTURNTLS:
+		return stnrapiv2.ProtocolTLS, stnrapiv2.ServerTypeTURN, nil
+	case stnrapiv2.ProtocolTURNDTLS:
+		return stnrapiv2.ProtocolDTLS, stnrapiv2.ServerTypeTURN, nil
+	case stnrapiv2.ProtocolSRT:
+		return stnrapiv2.ProtocolUDP, stnrapiv2.ServerTypeSRT, nil
+	}
+
+	return stnrapiv2.ProtocolUnknown, stnrapiv2.ServerTypeUnknown, NewNonCriticalError(InvalidProtocol)
 }

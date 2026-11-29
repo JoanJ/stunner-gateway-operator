@@ -10,13 +10,13 @@ import (
 
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
-	"github.com/l7mp/stunner-gateway-operator/internal/config"
-	"github.com/l7mp/stunner-gateway-operator/internal/event"
-	"github.com/l7mp/stunner-gateway-operator/internal/store"
-	"github.com/l7mp/stunner-gateway-operator/internal/testutils"
-	opdefault "github.com/l7mp/stunner-gateway-operator/pkg/config"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/config"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/event"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/testutils"
+	opdefault "github.com/l7mp/stunner-gateway-operator/v2/pkg/config"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
 )
 
 // Config rendering pipeline benchmarks:
@@ -116,11 +116,8 @@ func BenchmarkRenderPipeline(b *testing.B) {
 			// Setup: prepare stores with N resources.
 			benchmarkSetup(n)
 
-			// Configure managed mode with EDS enabled (like the reference test).
-			config.DataplaneMode = config.DataplaneModeManaged
-			config.EnableEndpointDiscovery = true
+			// Configure relay-to-ClusterIP (like the reference test).
 			config.EnableRelayToClusterIP = true
-			config.EndpointSliceAvailable = true
 
 			// Create the renderer.
 			r := NewDefaultRenderer(RendererConfig{
@@ -129,10 +126,7 @@ func BenchmarkRenderPipeline(b *testing.B) {
 			}).(*renderer)
 
 			// Start the renderer.
-			err := r.Start(b.Context())
-			if err != nil {
-				b.Fatalf("failed to start renderer: %v", err)
-			}
+			go func() { _ = r.Start(b.Context()) }()
 
 			// Prepare the render context (outside the benchmark loop).
 			gc, err := r.getGatewayClass()
@@ -178,9 +172,7 @@ func BenchmarkRenderPipeline(b *testing.B) {
 			b.StopTimer()
 
 			// Restore default config.
-			config.EnableEndpointDiscovery = opdefault.DefaultEnableEndpointDiscovery
 			config.EnableRelayToClusterIP = opdefault.DefaultEnableRelayToClusterIP
-			config.DataplaneMode = config.NewDataplaneMode(opdefault.DefaultDataplaneMode)
 		})
 	}
 }

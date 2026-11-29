@@ -18,12 +18,15 @@ package v1
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
-	gwapiv1a2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
 )
 
 func init() {
-	SchemeBuilder.Register(&UDPRoute{}, &UDPRouteList{})
+	SchemeBuilder.Register(func(scheme *runtime.Scheme) error {
+		scheme.AddKnownTypes(GroupVersion, &UDPRoute{}, &UDPRouteList{})
+		return nil
+	})
 }
 
 // UDPRoute provides a way to route UDP traffic. When combined with a Gateway listener, it can be
@@ -45,75 +48,25 @@ type UDPRoute struct {
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
 	// Spec defines the desired state of UDPRoute.
-	Spec UDPRouteSpec `json:"spec"`
+	Spec RouteSpec `json:"spec"`
 
 	// Status defines the current state of UDPRoute.
-	Status gwapiv1a2.UDPRouteStatus `json:"status,omitempty"`
+	Status gwapiv1.UDPRouteStatus `json:"status,omitempty"`
 }
 
-// UDPRouteSpec defines the desired state of UDPRoute.
-type UDPRouteSpec struct {
-	gwapiv1.CommonRouteSpec `json:",inline"`
-
-	// Rules are a list of UDP matchers and actions.
-	//
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=16
-	Rules []UDPRouteRule `json:"rules"`
+// GetParentRefs returns the parent references of the route.
+func (r *UDPRoute) GetParentRefs() []gwapiv1.ParentReference {
+	return r.Spec.ParentRefs
 }
 
-// UDPRouteRule is the configuration for a given rule.
-type UDPRouteRule struct {
-	// BackendRefs defines the backend(s) where matching requests should be
-	// sent. UDPRouteRules correctly handle port ranges.
-	//
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=16
-	BackendRefs []BackendRef `json:"backendRefs,omitempty"`
+// GetRules returns the rules of the route.
+func (r *UDPRoute) GetRules() []RouteRule {
+	return r.Spec.Rules
 }
 
-// BackendRef defines how a Route should forward a request to a Kubernetes resource.
-type BackendRef struct {
-	// BackendObjectReference references a Kubernetes object.
-	BackendObjectReference `json:",inline"`
-}
-
-type BackendObjectReference struct {
-	// Group is the group of the referent. For example, "gateway.networking.k8s.io".
-	// When unspecified or empty string, core API group is inferred.
-	//
-	// +optional
-	// +kubebuilder:default=""
-	Group *gwapiv1.Group `json:"group,omitempty"`
-
-	// Kind is the Kubernetes resource kind of the referent. For example
-	// "Service".
-	//
-	// +optional
-	// +kubebuilder:default=Service
-	Kind *gwapiv1.Kind `json:"kind,omitempty"`
-
-	// Name is the name of the referent.
-	Name gwapiv1.ObjectName `json:"name"`
-
-	// Namespace is the namespace of the backend. When unspecified, the local
-	// namespace is inferred.
-	//
-	// +optional
-	Namespace *gwapiv1.Namespace `json:"namespace,omitempty"`
-
-	// Port specifies the destination port number to use for this resource. If port is not
-	// specified, all ports are allowed. If port is defined but endPort is not, allow only
-	// access to the given port. If both are specified, allows access in the port-range [port,
-	// endPort] inclusive.
-	//
-	// +optional
-	Port *gwapiv1.PortNumber `json:"port,omitempty"`
-
-	// EndPort specifies the upper threshold of the port-range. Only considered of port is also specified.
-	//
-	// +optional
-	EndPort *gwapiv1.PortNumber `json:"endPort,omitempty"`
+// GetRouteStatus returns the route status of the route.
+func (r *UDPRoute) GetRouteStatus() *gwapiv1.RouteStatus {
+	return &r.Status.RouteStatus
 }
 
 // +kubebuilder:object:root=true
@@ -125,81 +78,21 @@ type UDPRouteList struct {
 	Items           []UDPRoute `json:"items"`
 }
 
-// conversions
-func ConvertV1A2UDPRouteToV1(src *gwapiv1a2.UDPRoute) *UDPRoute {
+// ConvertV1UDPRouteToStnrV1 converts a graduated Gateway API v1 UDPRoute to the STUNner-native
+// representation, dropping the unsupported upstream backend weight (see
+// convertBackendRefs).
+func ConvertV1UDPRouteToStnrV1(src *gwapiv1.UDPRoute) *UDPRoute {
 	if src == nil {
 		return nil
 	}
 	dst := new(UDPRoute)
-	ConvertV1A2UDPRouteToV1Into(src, dst)
-	return dst
-}
-
-func ConvertV1A2UDPRouteToV1Into(src *gwapiv1a2.UDPRoute, dst *UDPRoute) {
 	src.ObjectMeta.DeepCopyInto(&dst.ObjectMeta)
 	src.Spec.CommonRouteSpec.DeepCopyInto(&dst.Spec.CommonRouteSpec)
 	src.Status.RouteStatus.DeepCopyInto(&dst.Status.RouteStatus)
 
-	dst.Spec.Rules = make([]UDPRouteRule, len(src.Spec.Rules))
+	dst.Spec.Rules = make([]RouteRule, len(src.Spec.Rules))
 	for i := range src.Spec.Rules {
-		dst.Spec.Rules[i].BackendRefs = make([]BackendRef, len(src.Spec.Rules[i].BackendRefs))
-		for j := range src.Spec.Rules[i].BackendRefs {
-			b := src.Spec.Rules[i].BackendRefs[j].BackendObjectReference
-			dst.Spec.Rules[i].BackendRefs[j].BackendObjectReference = BackendObjectReference{
-				Group:     b.Group,
-				Kind:      b.Kind,
-				Name:      b.Name,
-				Namespace: b.Namespace,
-				// ignore port!
-			}
-		}
+		dst.Spec.Rules[i].BackendRefs = convertBackendRefs(src.Spec.Rules[i].BackendRefs)
 	}
-}
-
-func ConvertV1UDPRouteToV1A2(src *UDPRoute) *gwapiv1a2.UDPRoute {
-	if src == nil {
-		return nil
-	}
-	dst := new(gwapiv1a2.UDPRoute)
-	ConvertV1UDPRouteToV1A2Into(src, dst)
 	return dst
-}
-
-func ConvertV1UDPRouteToV1A2Into(src *UDPRoute, dst *gwapiv1a2.UDPRoute) {
-	src.ObjectMeta.DeepCopyInto(&dst.ObjectMeta)
-	src.Spec.CommonRouteSpec.DeepCopyInto(&dst.Spec.CommonRouteSpec)
-	src.Status.RouteStatus.DeepCopyInto(&dst.Status.RouteStatus)
-
-	dst.Spec.Rules = make([]gwapiv1a2.UDPRouteRule, len(src.Spec.Rules))
-	for i := range src.Spec.Rules {
-		dst.Spec.Rules[i].BackendRefs = make([]gwapiv1a2.BackendRef, len(src.Spec.Rules[i].BackendRefs))
-		for j := range src.Spec.Rules[i].BackendRefs {
-			b := src.Spec.Rules[i].BackendRefs[j].BackendObjectReference
-			dst.Spec.Rules[i].BackendRefs[j].BackendObjectReference = gwapiv1a2.BackendObjectReference{
-				Group:     b.Group,
-				Kind:      b.Kind,
-				Name:      b.Name,
-				Namespace: b.Namespace,
-				// ignore port!
-			}
-		}
-	}
-}
-
-func ConvertV1A2UDPRouteToV1List(src *gwapiv1a2.UDPRouteList) *UDPRouteList {
-	if src == nil {
-		return nil
-	}
-	dst := new(UDPRouteList)
-	ConvertV1A2UDPRouteToV1ListInto(src, dst)
-	return dst
-}
-
-func ConvertV1A2UDPRouteToV1ListInto(src *gwapiv1a2.UDPRouteList, dst *UDPRouteList) {
-	dst.TypeMeta = src.TypeMeta
-	src.ListMeta.DeepCopyInto(&dst.ListMeta)
-	dst.Items = make([]UDPRoute, len(src.Items))
-	for i := range src.Items {
-		ConvertV1A2UDPRouteToV1Into(&src.Items[i], &dst.Items[i])
-	}
 }

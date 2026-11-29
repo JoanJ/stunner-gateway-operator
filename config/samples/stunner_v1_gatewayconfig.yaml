@@ -1,0 +1,9 @@
+apiVersion: stunner.l7mp.io/v1
+kind: GatewayConfig
+metadata:
+  name: gatewayconfig-sample
+  namespace: stunner
+spec:
+  authType: static
+  userName: "user-1"
+  password: "pass-1"

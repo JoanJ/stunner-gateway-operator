@@ -18,11 +18,11 @@ package controllers
 
 import (
 	"context"
-	// "fmt"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -33,10 +33,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
-	"github.com/l7mp/stunner-gateway-operator/internal/event"
-	"github.com/l7mp/stunner-gateway-operator/internal/store"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/event"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
 )
 
 const secretGatewayConfigIndex = "secretGatewayConfigIndex"
@@ -44,12 +44,11 @@ const secretGatewayConfigIndex = "secretGatewayConfigIndex"
 // GatewayConfigReconciler reconciles a GatewayConfig object
 type gatewayConfigReconciler struct {
 	client.Client
-	eventCh     event.EventChannel
-	terminating bool
-	log         logr.Logger
+	eventCh chan<- event.Event
+	log     logr.Logger
 }
 
-func NewGatewayConfigController(mgr manager.Manager, ch event.EventChannel, log logr.Logger) (Controller, error) {
+func NewGatewayConfigController(mgr manager.Manager, ch chan<- event.Event, log logr.Logger) (Controller, error) {
 	ctx := context.Background()
 	r := &gatewayConfigReconciler{
 		Client:  mgr.GetClient(),
@@ -61,9 +60,6 @@ func NewGatewayConfigController(mgr manager.Manager, ch event.EventChannel, log 
 	if err != nil {
 		return nil, err
 	}
-
-	// increase the ref count on the channel
-	r.eventCh.Get()
 
 	r.log.Info("Created GatewayConfig controller")
 
@@ -84,9 +80,9 @@ func NewGatewayConfigController(mgr manager.Manager, ch event.EventChannel, log 
 
 	// watch Secret objects referenced by one of our GatewayConfigs
 	if err := c.Watch(
-		source.Kind(mgr.GetCache(), &corev1.Secret{},
-			&handler.TypedEnqueueRequestForObject[*corev1.Secret]{},
-			predicate.NewTypedPredicateFuncs[*corev1.Secret](r.validateSecretForReconcile)),
+		source.Kind(mgr.GetCache(), secretMetadata(),
+			&handler.TypedEnqueueRequestForObject[*metav1.PartialObjectMetadata]{},
+			predicate.NewTypedPredicateFuncs[*metav1.PartialObjectMetadata](r.validateSecretForReconcile)),
 	); err != nil {
 		return nil, err
 	}
@@ -97,11 +93,6 @@ func NewGatewayConfigController(mgr manager.Manager, ch event.EventChannel, log 
 
 func (r *gatewayConfigReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	log := r.log.WithValues("resource", req.String())
-
-	if r.terminating {
-		r.log.V(2).Info("Controller terminating, suppressing reconciliation")
-		return reconcile.Result{}, nil
-	}
 
 	log.Info("Reconciling")
 	configList := []client.Object{}
@@ -163,15 +154,13 @@ func (r *gatewayConfigReconciler) Reconcile(ctx context.Context, req reconcile.R
 	store.AuthSecrets.Reset(authSecretList)
 	r.log.V(2).Info("Reset AuthSecret store", "secrets", store.AuthSecrets.String())
 
-	if !r.terminating {
-		r.eventCh.Channel() <- event.NewEventReconcile()
-	}
+	event.Send(ctx, r.eventCh, event.NewEventReconcile(string(r.Name())))
 
 	return reconcile.Result{}, nil
 }
 
 // validateSecretForReconcile checks whether the Secret belongs to a valid GatewayConfig.
-func (r *gatewayConfigReconciler) validateSecretForReconcile(secret *corev1.Secret) bool {
+func (r *gatewayConfigReconciler) validateSecretForReconcile(secret *metav1.PartialObjectMetadata) bool {
 	gcList := &stnrgwv1.GatewayConfigList{}
 	secretName := store.GetNamespacedName(secret).String()
 	if err := r.List(context.Background(), gcList, &client.ListOptions{
@@ -221,7 +210,4 @@ func secretGatewayConfigIndexFunc(o client.Object) []string {
 	return ret
 }
 
-func (r *gatewayConfigReconciler) Terminate() {
-	r.terminating = true
-	r.eventCh.Put()
-}
+func (r *gatewayConfigReconciler) Name() ControllerName { return GatewayConfigControllerName }

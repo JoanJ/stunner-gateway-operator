@@ -18,10 +18,12 @@ package integration
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
-	"math/rand"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,23 +40,18 @@ import (
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	ctrlcfg "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
-	gwapiv1a2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
 
-	"github.com/l7mp/stunner-gateway-operator/internal/config"
-	licensemgr "github.com/l7mp/stunner-gateway-operator/internal/licensemanager"
-	"github.com/l7mp/stunner-gateway-operator/internal/operator"
-	"github.com/l7mp/stunner-gateway-operator/internal/renderer"
-	"github.com/l7mp/stunner-gateway-operator/internal/testutils"
-	"github.com/l7mp/stunner-gateway-operator/internal/updater"
-	opdefault "github.com/l7mp/stunner-gateway-operator/pkg/config"
-	stnrv1 "github.com/l7mp/stunner/pkg/apis/v1"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/app"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/operator"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/testutils"
+	stnrapiv2 "github.com/l7mp/stunner/v2/pkg/apis/v2"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
+	stnrgwv1a1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1alpha1"
 )
 
 // auxiliary tests
@@ -63,11 +60,37 @@ var auxiliaryTest = func() {}
 // Empty customer key for testing
 var customerTestKey string
 
+// newCertPEM is another certificate for the key of testutils.TestKeyPEM, newKeyPEM that key in
+// another encoding: each makes a valid pair with the other half of the test Secret.
+const (
+	newCertPEM = `-----BEGIN CERTIFICATE-----
+MIIBjjCCATOgAwIBAgIUZHZvdmK+nyYsv6TqRECcshGb0Y8wCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQbmV3LnN0dW5uZXIudGVzdDAgFw0yNjEwMjUxODMzMjNaGA8y
+MTI2MTAwMTE4MzMyM1owGzEZMBcGA1UEAwwQbmV3LnN0dW5uZXIudGVzdDBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABFhdEA9FkCxlJ+cmWH9dbMwKIYjDkiyqFzVi
+OvKVG42UYauvwjmR5JSPmXJgSuFmtT9e88otC8CtOvgGR2GrhFajUzBRMB0GA1Ud
+DgQWBBS3n8s5lDJ8ja9hQh8D97hwc8U87jAfBgNVHSMEGDAWgBS3n8s5lDJ8ja9h
+Qh8D97hwc8U87jAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCG
+c+O2y9VidZ6oktAqvJ8TQn6nWfXsw5AbOOtjbG2LKgIhAOJAr4qmeWHXeitDQF/f
+sQr0KW+OWTDOJBZZP0yVxgyD
+-----END CERTIFICATE-----
+`
+	newKeyPEM = `-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIJUFynLnF+6q5kI2PfOO/rqz8N9FfwJ8gyPzm8GjRPEZoAoGCCqGSM49
+AwEHoUQDQgAEWF0QD0WQLGUn5yZYf11szAohiMOSLKoXNWI68pUbjZRhq6/COZHk
+lI+ZcmBK4Wa1P17zyi0LwK06+AZHYauEVg==
+-----END EC PRIVATE KEY-----
+`
+)
+
+var (
+	newCert64 = base64.StdEncoding.EncodeToString([]byte(newCertPEM))
+	newKey64  = base64.StdEncoding.EncodeToString([]byte(newKeyPEM))
+)
+
 // Define utility constants for object names and testing timeouts/durations and intervals.
 const (
-	newCert64 = "bmV3Y2VydA==" // newcert
-	newKey64  = "bmV3a2V5"     // newkey
-	timeout   = time.Second * 10
+	timeout = time.Second * 10
 	// duration = time.Second * 10
 	interval = time.Millisecond * 250
 	loglevel = -4
@@ -82,10 +105,12 @@ var (
 	testGwClass       *gwapiv1.GatewayClass
 	testGwConfig      *stnrgwv1.GatewayConfig
 	testGw            *gwapiv1.Gateway
-	testUDPRouteV1A2  *gwapiv1a2.UDPRoute
+	testUDPRouteGwAPI *gwapiv1.UDPRoute
 	testUDPRoute      *stnrgwv1.UDPRoute
+	testTCPRoute      *stnrgwv1.TCPRoute
+	testTURNRoute     *stnrgwv1.TURNRoute
+	testTunnelSecret  *corev1.Secret
 	testSvc           *corev1.Service
-	testEndpoint      *corev1.Endpoints
 	testEndpointSlice *discoveryv1.EndpointSlice
 	testNode          *corev1.Node
 	testSecret        *corev1.Secret
@@ -102,6 +127,7 @@ var (
 	cancel, opCancel context.CancelFunc
 	scheme           *runtime.Scheme = runtime.NewScheme()
 	op               *operator.Operator
+	theApp           *app.App
 	cdsServerAddr    string
 	setupLog         logr.Logger
 )
@@ -129,7 +155,7 @@ var _ = BeforeSuite(func() {
 	testEnv = &envtest.Environment{
 		CRDDirectoryPaths: []string{
 			filepath.Join("..", "config", "crd", "bases"),
-			filepath.Join("..", "config", "gateway-api-v1.0.0", "crd"),
+			filepath.Join("..", "config", "gateway-api-v1.6.2", "crd"),
 		},
 		ErrorIfCRDPathMissing:    true,
 		AttachControlPlaneOutput: true,
@@ -147,11 +173,11 @@ var _ = BeforeSuite(func() {
 	// Gateway API schemes
 	err = gwapiv1.AddToScheme(scheme) //nolint:staticcheck
 	Expect(err).NotTo(HaveOccurred())
-	err = gwapiv1a2.AddToScheme(scheme) //nolint:staticcheck
-	Expect(err).NotTo(HaveOccurred())
 
 	// STUNner CRD scheme
 	err = stnrgwv1.AddToScheme(scheme) //nolint:staticcheck
+	Expect(err).NotTo(HaveOccurred())
+	err = stnrgwv1a1.AddToScheme(scheme) //nolint:staticcheck
 	Expect(err).NotTo(HaveOccurred())
 
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
@@ -164,7 +190,8 @@ var _ = BeforeSuite(func() {
 
 var _ = AfterSuite(func() {
 	By("removing test namespace")
-	Expect(k8sClient.Delete(ctx, testNs)).Should(Succeed())
+	// the last phase may have cancelled the shared context already
+	Expect(k8sClient.Delete(context.Background(), testNs)).Should(Succeed())
 
 	cancel()
 
@@ -173,76 +200,45 @@ var _ = AfterSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 })
 
-func initOperator(mgrCtx, opCtx context.Context) {
-	setupLog.Info("setting up client manager")
-	on := true
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:     scheme,
-		Controller: ctrlcfg.Controller{SkipNameValidation: &on},
-	})
+// initOperator assembles and starts a fresh operator instance on the current global settings,
+// the way main does through the app package. tweak may adjust the configuration
+// before assembly.
+func initOperator(ctx context.Context, tweak ...func(*app.Config)) {
+	appCfg := app.NewConfig()
+	// make rendering fast, and do not hold the first render for controllers with nothing to
+	// reconcile
+	appCfg.ThrottleTimeout = 10 * time.Millisecond
+	appCfg.StartupRenderTimeout = 500 * time.Millisecond
+	appCfg.MetricsAddr, appCfg.ProbeAddr, appCfg.PprofAddr = "0", "0", "0"
+	appCfg.SkipNameValidation = true
+	appCfg.CustomerKey = customerTestKey
+
+	// let the kernel pick a free port: a blind random port may collide with the ephemeral
+	// sockets of a previous test phase
+	cdsProbe, err := net.Listen("tcp", "127.0.0.1:0")
 	Expect(err).NotTo(HaveOccurred())
+	cdsPort := cdsProbe.Addr().(*net.TCPAddr).Port
+	Expect(cdsProbe.Close()).To(Succeed())
+	appCfg.CDSAddress = fmt.Sprintf(":%d", cdsPort)
+	appCfg.CDSAdvertisedAddress = fmt.Sprintf("127.0.0.1:%d", cdsPort)
+	cdsServerAddr = appCfg.CDSAdvertisedAddress
 
-	setupLog.Info("setting up license manager")
-	m := licensemgr.NewManager(customerTestKey, ctrl.Log)
+	for _, t := range tweak {
+		t(&appCfg)
+	}
 
-	setupLog.Info("setting up config renderer")
-	r := renderer.NewRenderer(renderer.RendererConfig{
-		Scheme:         scheme,
-		LicenseManager: m,
-		Logger:         ctrl.Log,
-	})
-	Expect(r).NotTo(BeNil())
-
-	setupLog.Info("setting up updater client")
-	u := updater.NewUpdater(updater.UpdaterConfig{
-		Manager: mgr,
-		Logger:  ctrl.Log,
-	})
-
-	cdsServerAddr = fmt.Sprintf(":%d", rand.Intn(1<<15)+1<<15)
-	setupLog.Info("setting up CDS server", "address", cdsServerAddr)
-	c := config.NewCDSServer(cdsServerAddr, ctrl.Log)
-
-	// make rendering fast!
-	config.ThrottleTimeout = 10 * time.Millisecond
-
-	setupLog.Info("setting up operator")
-	op = operator.NewOperator(operator.OperatorConfig{
-		ControllerName: opdefault.DefaultControllerName,
-		Manager:        mgr,
-		RenderCh:       r.GetRenderChannel(),
-		ConfigCh:       c.GetConfigUpdateChannel(),
-		UpdaterCh:      u.GetUpdaterChannel(),
-		Logger:         ctrl.Log,
-	})
-
-	m.SetOperatorChannel(op.GetOperatorChannel())
-	r.SetOperatorChannel(op.GetOperatorChannel())
-	u.SetAckChannel(op.GetOperatorChannel())
-	op.SetProgressReporters(r, u, c)
-
-	setupLog.Info("starting renderer thread")
-	err = r.Start(mgrCtx)
+	setupLog.Info("setting up the operator", appCfg.Summary()...)
+	a, err := app.New(appCfg, cfg, scheme, ctrl.Log)
 	Expect(err).NotTo(HaveOccurred())
+	op = a.Operator
+	theApp = a
 
-	setupLog.Info("starting updater thread")
-	err = u.Start(mgrCtx)
-	Expect(err).NotTo(HaveOccurred())
-
-	setupLog.Info("starting config discovery server")
-	err = c.Start(mgrCtx)
-	Expect(err).NotTo(HaveOccurred())
-
-	setupLog.Info("starting operator thread")
-	err = op.Start(opCtx, nil)
-	Expect(err).NotTo(HaveOccurred())
-
-	setupLog.Info("starting manager")
+	setupLog.Info("starting the operator")
 	// must be explicitly cancelled!
 	go func() {
 		defer GinkgoRecover()
-		err := mgr.Start(mgrCtx)
-		Expect(err).ToNot(HaveOccurred(), "failed to run manager")
+		err := a.Start(ctx)
+		Expect(err).ToNot(HaveOccurred(), "failed to run the operator")
 	}()
 }
 
@@ -253,14 +249,16 @@ func InitResources() {
 	testGw = testutils.TestGw.DeepCopy()
 	testUDPRoute = testutils.TestUDPRoute.DeepCopy()
 	testSvc = testutils.TestSvc.DeepCopy()
-	testEndpoint = testutils.TestEndpoint.DeepCopy()
 	testEndpointSlice = testutils.TestEndpointSlice.DeepCopy()
 	testNode = testutils.TestNode.DeepCopy()
 	testSecret = testutils.TestSecret.DeepCopy()
 	testAuthSecret = testutils.TestAuthSecret.DeepCopy()
 	testStaticSvc = testutils.TestStaticSvc.DeepCopy()
 	testDataplane = testutils.TestDataplane.DeepCopy()
-	testUDPRouteV1A2 = testutils.TestUDPRouteV1A2.DeepCopy()
+	testUDPRouteGwAPI = testutils.TestUDPRouteV1.DeepCopy()
+	testTCPRoute = testutils.TestTCPRoute.DeepCopy()
+	testTURNRoute = testutils.TestTURNRoute.DeepCopy()
+	testTunnelSecret = testutils.TestTunnelSecret.DeepCopy()
 	testDaemonSet = testutils.TestDaemonSet.DeepCopy()
 }
 
@@ -284,10 +282,10 @@ func TestAPIs(t *testing.T) {
 	RunSpecs(t, "Controller Suite")
 }
 
-// managed mode test helper
-type ConfigChecker func(conf *stnrv1.StunnerConfig) bool
+// ConfigChecker checks a config served over CDS.
+type ConfigChecker func(conf *stnrapiv2.StunnerConfig) bool
 
-func checkConfig(ch chan *stnrv1.StunnerConfig, checker ConfigChecker) bool {
+func checkConfig(ch chan *stnrapiv2.StunnerConfig, checker ConfigChecker) bool {
 	timeoutCh := time.After(timeout)
 	for {
 		select {
@@ -311,21 +309,11 @@ func checkConfig(ch chan *stnrv1.StunnerConfig, checker ConfigChecker) bool {
 // Test cases
 // -----------------------
 var _ = Describe("Integration test:", Ordered, func() {
-	// LEGACY
-	// Endpoints controller
-	legacyModeEndpointControllerTest()
-
-	// LEGACY
-	// EndpointSlice controller
-	legacyModeTest()
-
-	// MANAGED
-	// Endpoints controller
-	managedModeEndpointControllerTest()
-
-	// MANAGED
-	// EndpointSlice controller
+	// RENDERING AND MANAGED DATAPLANES
 	managedModeTest()
+
+	// HA: standby and restart
+	haOperatorTest()
 
 	// Auxiliary
 	auxiliaryTest()
@@ -335,87 +323,20 @@ var _ = Describe("Integration test:", Ordered, func() {
 	finalizerTest()
 })
 
-func legacyModeEndpointControllerTest() {
-	Context(`When using the "legacy" dataplane mode with the legacy endpoints controller`, Ordered, func() {
-		It(`should be possible to initialize the operator`, func() {
-			config.DataplaneMode = config.DataplaneModeLegacy
-			config.EndpointSliceAvailable = false
-			ctx, cancel = context.WithCancel(context.Background())
-			initOperator(ctx, ctx)
-			op.SetFinalizer(false) // we call the finalizer manually
-			InitResources()
-		})
-	})
-
-	testLegacyModeEndpointController()
-
-	Context(`When terminating the operator after the legacy-mode test with the endpoints controller`, Ordered, func() {
-		It("should stabilize", func() {
-			op.Stabilize()
-			cancel()
-		})
-	})
-}
-
-func legacyModeTest() {
-	Context(`When using the "legacy" dataplane mode with the legacy endpointslice controller`, func() {
-		It(`should be possible to restart the operator using ghe endpointslice controller`, func() {
-			config.DataplaneMode = config.DataplaneModeLegacy
-			config.EndpointSliceAvailable = true
-			ctx, cancel = context.WithCancel(context.Background())
-			initOperator(ctx, ctx)
-			op.SetFinalizer(false) // we call the finalizer manually
-			InitResources()
-		})
-	})
-
-	testLegacyMode()
-
-	Context(`When terminating the operator after the legacy-mode test with the endpointslice controller`, Ordered, func() {
-		It("should stabilize", func() {
-			op.Stabilize()
-			cancel()
-		})
-	})
-}
-
-func managedModeEndpointControllerTest() {
-	Context(`When using the "managed" dataplane mode with the legacy endpoints controller`, func() {
-		It(`should be possible to set the dataplane mode to "managed"`, func() {
-			config.EndpointSliceAvailable = false
-			config.DataplaneMode = config.DataplaneModeManaged
-			ctx, cancel = context.WithCancel(context.Background())
-			initOperator(ctx, ctx)
-			op.SetFinalizer(false) // we call the finalizer manually
-			InitResources()
-		})
-	})
-
-	testManagedModeEndpointController()
-
-	Context(`When terminating the operator after the managed-mode test with the endpointslice controller`, Ordered, func() {
-		It("should stabilize", func() {
-			op.Stabilize()
-			cancel()
-		})
-	})
-}
-
 func managedModeTest() {
-	Context(`When using the "managed" dataplane mode with the legacy endpointslice controller`, func() {
-		It(`should be possible to set the dataplane mode to "managed"`, func() {
-			config.EndpointSliceAvailable = true
-			config.DataplaneMode = config.DataplaneModeManaged
+	Context(`When starting the operator`, func() {
+		It(`should be possible to initialize the operator`, func() {
 			ctx, cancel = context.WithCancel(context.Background())
-			initOperator(ctx, ctx)
+			initOperator(ctx)
 			op.SetFinalizer(false) // we call the finalizer manually
 			InitResources()
 		})
 	})
 
+	testRendering()
 	testManagedMode()
 
-	Context(`When terminating the operator after the managed-mode test with the endpointslice controller`, Ordered, func() {
+	Context(`When terminating the operator after the managed-mode test`, Ordered, func() {
 		It("should stabilize", func() {
 			op.Stabilize()
 			cancel()
@@ -426,12 +347,12 @@ func managedModeTest() {
 func finalizerTest() {
 	Context(`When trying to finalize the operator`, Ordered, func() {
 		It(`should be possible to set up a new operator`, func() {
-			config.EndpointSliceAvailable = true
-			config.DataplaneMode = config.DataplaneModeManaged
 			ctx, cancel = context.WithCancel(context.Background())
+			// the operator gets its own context: stopping it runs the finalizer on the way
+			// out, while the checks keep using ctx for their API calls
 			opCtx, opC := context.WithCancel(context.Background())
 			opCancel = opC
-			initOperator(ctx, opCtx)
+			initOperator(opCtx)
 			op.SetFinalizer(true) // should be the default
 			InitResources()
 			setupLog.Info("opcancel", "cancel", fmt.Sprintf("%#v", opCancel))
@@ -446,4 +367,35 @@ func finalizerTest() {
 			// AfterSuite calls cancel()
 		})
 	})
+}
+
+// tlsOf returns the TLS of a listener, empty for none.
+func tlsOf(l stnrapiv2.ListenerConfig) stnrapiv2.TLSConfig {
+	if l.TLS == nil {
+		return stnrapiv2.TLSConfig{}
+	}
+	return *l.TLS
+}
+
+// serverOf returns the server a listener of a config feeds.
+func serverOf(conf *stnrapiv2.StunnerConfig, l stnrapiv2.ListenerConfig) stnrapiv2.ServerConfig {
+	s, _ := conf.GetServerConfig(l.FirstServer())
+	return s
+}
+
+// serverFilterBlocks returns the address blocks of the server filters of a cluster, of every
+// server of a config.
+func serverFilterBlocks(conf *stnrapiv2.StunnerConfig, cluster string) []string {
+	ret := []string{}
+	for _, f := range conf.Filters {
+		if !strings.HasSuffix(f.Name, "/"+cluster) {
+			continue
+		}
+		for _, r := range f.Rules {
+			if r.IPBlock != nil {
+				ret = append(ret, r.IPBlock.CIDR)
+			}
+		}
+	}
+	return ret
 }

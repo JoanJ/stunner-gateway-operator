@@ -1,6 +1,12 @@
 package renderer
 
-// ErrorType species the type of a non-critical rendering error
+import (
+	"fmt"
+
+	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
+)
+
+// ErrorType specifies the type of a rendering error.
 type ErrorType int
 
 const (
@@ -24,12 +30,17 @@ const (
 	ServiceNotFound
 	ClusterIPNotFound
 	EndpointNotFound
-	InconsitentClusterType
+	InvalidEndpoint
+	InvalidTunnelURI
+	TunnelAuthNotFound
+	InvalidTunnelAuth
 	InvalidProtocol
 	PortUnavailable
+	InvalidCertificateRef
 	InvalidPortRange
 	PublicAddressNotFound
 	PublicListenerAddressNotFound
+	UnsupportedSRT
 )
 
 type TypedError struct {
@@ -53,9 +64,9 @@ func (e *CriticalError) Error() string {
 	case InvalidAuthType:
 		return "invalid authentication type"
 	case InvalidUsernamePassword:
-		return "missing username and/or password for plaintext authentication"
+		return "missing username and/or password for static authentication"
 	case InvalidSharedSecret:
-		return "missing shared-secret for longterm authentication"
+		return "missing shared-secret for ephemeral authentication"
 	case InvalidAuthConfig:
 		return "internal error: could not validate generated auth config"
 	case InvalidDataplane:
@@ -88,9 +99,9 @@ func NewNonCriticalError(reason ErrorType) error {
 func (e *NonCriticalError) Error() string {
 	switch e.reason {
 	case InvalidBackendGroup:
-		return "invalid Group in backend reference (expecing: None)"
+		return "invalid Group in backend reference (expecting core or stunner.l7mp.io)"
 	case InvalidBackendKind:
-		return "invalid Kind in backend reference (expecting Service)"
+		return "invalid Kind in backend reference (expecting Service or StaticService)"
 	case BackendNotFound:
 		return "backend not found"
 	case ServiceNotFound:
@@ -98,11 +109,19 @@ func (e *NonCriticalError) Error() string {
 	case ClusterIPNotFound:
 		return "no ClusterIP found for Service (this is fine for headless Services)"
 	case EndpointNotFound:
-		return "no Endpoint found for backend"
-	case InconsitentClusterType:
-		return "inconsitent cluster type for backends"
+		return "no endpoints found for backend"
+	case InvalidTunnelURI:
+		return "invalid tunnel URI (expecting a TURN URI)"
+	case TunnelAuthNotFound:
+		return "missing or invalid Secret for the tunnel authentication"
+	case InvalidTunnelAuth:
+		return "invalid tunnel authentication in Secret"
+	case InvalidEndpoint:
+		return "invalid backend address (expecting an IP address or prefix)"
 	case PortUnavailable:
 		return "port unavailable"
+	case InvalidCertificateRef:
+		return "invalid certificate reference"
 	case InvalidProtocol:
 		return "invalid protocol"
 	case InvalidPortRange:
@@ -111,30 +130,41 @@ func (e *NonCriticalError) Error() string {
 		return "no public address found for gateway"
 	case PublicListenerAddressNotFound:
 		return "no public address found for one or more listeners"
+	case UnsupportedSRT:
+		return "SRT listeners are not supported"
 	}
 	return "Unknown error"
 }
 
-// IsCritical returns true of an error is critical.
+// ParametersError is why a Gateway is not accepted for its parameters, with the reason of its
+// Accepted status condition.
+type ParametersError struct {
+	Reason  gwapiv1.GatewayConditionReason
+	message string
+}
+
+// NewParametersError creates a new parameters error.
+func NewParametersError(reason gwapiv1.GatewayConditionReason, format string, args ...any) error {
+	return &ParametersError{Reason: reason, message: fmt.Sprintf(format, args...)}
+}
+
+// Error returns an error message.
+func (e *ParametersError) Error() string { return e.message }
+
+// IsCritical returns true if an error is critical.
 func IsCritical(e error) bool {
 	_, ok := e.(*CriticalError)
 	return ok
 }
 
-// IsCriticalError returns true of an error is a critical error of the given type.
-func IsCriticalError(e error, reason ErrorType) bool {
-	err, ok := e.(*CriticalError)
-	return ok && err.reason == reason
-}
-
-// IsNonCritical returns true of an error is critical.
+// IsNonCritical returns true if an error is non-critical.
 func IsNonCritical(e error) bool {
 	_, ok := e.(*NonCriticalError)
 	return ok
 }
 
-// IsNonCriticalError returns true of an error is a critical error of the given type.
+// IsNonCriticalError returns true if an error is a non-critical error of the given type.
 func IsNonCriticalError(e error, reason ErrorType) bool {
 	err, ok := e.(*NonCriticalError)
-	return err != nil && ok && err.reason == reason
+	return ok && err.reason == reason
 }

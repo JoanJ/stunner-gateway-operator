@@ -14,6 +14,7 @@ import (
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -26,12 +27,12 @@ import (
 
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
-	"github.com/l7mp/stunner-gateway-operator/internal/config"
-	"github.com/l7mp/stunner-gateway-operator/internal/event"
-	"github.com/l7mp/stunner-gateway-operator/internal/store"
-	opdefault "github.com/l7mp/stunner-gateway-operator/pkg/config"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/config"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/event"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
+	opdefault "github.com/l7mp/stunner-gateway-operator/v2/pkg/config"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
 )
 
 const (
@@ -41,13 +42,12 @@ const (
 
 type gatewayReconciler struct {
 	client.Client
-	eventCh     event.EventChannel
-	terminating bool
-	log         logr.Logger
+	eventCh chan<- event.Event
+	log     logr.Logger
 }
 
 // NewGatewayController registers a reconciler for Gateway and the associated Secret objects.
-func NewGatewayController(mgr manager.Manager, ch event.EventChannel, log logr.Logger) (Controller, error) {
+func NewGatewayController(mgr manager.Manager, ch chan<- event.Event, log logr.Logger) (Controller, error) {
 	ctx := context.Background()
 	r := &gatewayReconciler{
 		Client:  mgr.GetClient(),
@@ -59,9 +59,6 @@ func NewGatewayController(mgr manager.Manager, ch event.EventChannel, log logr.L
 	if err != nil {
 		return nil, err
 	}
-
-	// increase the ref count on the channel
-	r.eventCh.Get()
 
 	r.log.Info("Created Gateway controller")
 
@@ -108,37 +105,35 @@ func NewGatewayController(mgr manager.Manager, ch event.EventChannel, log logr.L
 
 	// watch Secret objects referenced by one of our Gateways
 	if err := c.Watch(
-		source.Kind(mgr.GetCache(), &corev1.Secret{},
-			&handler.TypedEnqueueRequestForObject[*corev1.Secret]{},
-			predicate.NewTypedPredicateFuncs[*corev1.Secret](r.validateSecretForReconcile)),
+		source.Kind(mgr.GetCache(), secretMetadata(),
+			&handler.TypedEnqueueRequestForObject[*metav1.PartialObjectMetadata]{},
+			predicate.NewTypedPredicateFuncs[*metav1.PartialObjectMetadata](r.validateSecretForReconcile)),
 	); err != nil {
 		return nil, err
 	}
 	r.log.Info("watching Secret objects")
 
-	if config.DataplaneMode == config.DataplaneModeManaged {
-		// watch Deployment objects referenced by one of our Gateways
-		if err := c.Watch(
-			source.Kind(mgr.GetCache(), &appv1.Deployment{},
-				&handler.TypedEnqueueRequestForObject[*appv1.Deployment]{},
-				predicate.NewTypedPredicateFuncs[*appv1.Deployment](r.validateDeploymentForReconcile)),
-		); err != nil {
-			return nil, err
-		}
-		r.log.Info("Watching dataplane Deployment objects")
-
-		// watch DaemonSet objects referenced by one of our Gateways
-		if err := c.Watch(
-			source.Kind(mgr.GetCache(), &appv1.DaemonSet{},
-				&handler.TypedEnqueueRequestForObject[*appv1.DaemonSet]{},
-				predicate.NewTypedPredicateFuncs[*appv1.DaemonSet](r.validateDaemonSetForReconcile)),
-		); err != nil {
-			return nil, err
-		}
-		r.log.Info("Watching dataplane DaemonSet objects")
+	// watch Deployment objects referenced by one of our Gateways
+	if err := c.Watch(
+		source.Kind(mgr.GetCache(), &appv1.Deployment{},
+			&handler.TypedEnqueueRequestForObject[*appv1.Deployment]{},
+			predicate.NewTypedPredicateFuncs[*appv1.Deployment](r.validateDeploymentForReconcile)),
+	); err != nil {
+		return nil, err
 	}
+	r.log.Info("Watching dataplane Deployment objects")
 
-	// NOTE: LoadBalancer Service resources are watched by the UDPRoute controller (together
+	// watch DaemonSet objects referenced by one of our Gateways
+	if err := c.Watch(
+		source.Kind(mgr.GetCache(), &appv1.DaemonSet{},
+			&handler.TypedEnqueueRequestForObject[*appv1.DaemonSet]{},
+			predicate.NewTypedPredicateFuncs[*appv1.DaemonSet](r.validateDaemonSetForReconcile)),
+	); err != nil {
+		return nil, err
+	}
+	r.log.Info("Watching dataplane DaemonSet objects")
+
+	// NOTE: LoadBalancer Service resources are watched by the route controller (together
 	// with backend Services)
 
 	return r, nil
@@ -148,11 +143,6 @@ func NewGatewayController(mgr manager.Manager, ch event.EventChannel, log logr.L
 // of the Gateways managed by this controller.
 func (r *gatewayReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	log := r.log.WithValues("resource", req.String())
-
-	if r.terminating {
-		r.log.V(2).Info("Controller terminating, suppressing reconciliation")
-		return reconcile.Result{}, nil
-	}
 
 	log.Info("Reconciling")
 	gatewayClassList := []client.Object{}
@@ -216,8 +206,8 @@ func (r *gatewayReconciler) Reconcile(ctx context.Context, req reconcile.Request
 					// obtain ref'd secret
 					secret := corev1.Secret{}
 
-					// if no explicit Service namespace is provided, use the
-					// Gateway namespace to lookup the provided Service
+					// if no explicit Secret namespace is provided, use the
+					// Gateway namespace to lookup the provided Secret
 					secretNamespace := gw.Namespace
 					if ref.Namespace != nil {
 						secretNamespace = string(*ref.Namespace)
@@ -242,23 +232,21 @@ func (r *gatewayReconciler) Reconcile(ctx context.Context, req reconcile.Request
 
 					// TODO: check for ReferenceGrants
 
-					r.log.V(2).Info("found Secret", "name", store.GetObjectKey(&gc))
+					r.log.V(2).Info("found Secret", "name", store.GetObjectKey(&secret))
 					secretList = append(secretList, &secret)
 				}
 			}
 
-			if config.DataplaneMode == config.DataplaneModeManaged {
-				resourceName := store.GetNamespacedName(&gw)
+			resourceName := store.GetNamespacedName(&gw)
 
-				dp := &appv1.Deployment{}
-				if err := r.Get(context.Background(), resourceName, dp); err == nil {
-					deploymentList = append(deploymentList, dp)
-				}
+			dp := &appv1.Deployment{}
+			if err := r.Get(ctx, resourceName, dp); err == nil {
+				deploymentList = append(deploymentList, dp)
+			}
 
-				ds := &appv1.DaemonSet{}
-				if err := r.Get(context.Background(), resourceName, ds); err == nil {
-					daemonSetList = append(daemonSetList, dp)
-				}
+			ds := &appv1.DaemonSet{}
+			if err := r.Get(ctx, resourceName, ds); err == nil {
+				daemonSetList = append(daemonSetList, ds)
 			}
 		}
 	}
@@ -279,7 +267,7 @@ func (r *gatewayReconciler) Reconcile(ctx context.Context, req reconcile.Request
 	store.DaemonSets.Reset(daemonSetList)
 	r.log.V(2).Info("reset DaemonSet store", "daemonSets", store.DaemonSets.String())
 
-	r.eventCh.Channel() <- event.NewEventReconcile()
+	event.Send(ctx, r.eventCh, event.NewEventReconcile(string(r.Name())))
 
 	return reconcile.Result{}, nil
 }
@@ -309,7 +297,7 @@ func (r *gatewayReconciler) validateGatewayForReconcile(gw *gwapiv1.Gateway) boo
 }
 
 // validateSecretForReconcile checks whether the Secret belongs to a valid Gateway.
-func (r *gatewayReconciler) validateSecretForReconcile(secret *corev1.Secret) bool {
+func (r *gatewayReconciler) validateSecretForReconcile(secret *metav1.PartialObjectMetadata) bool {
 	gwList := &gwapiv1.GatewayList{}
 	secretName := store.GetNamespacedName(secret).String()
 	if err := r.List(context.Background(), gwList, &client.ListOptions{
@@ -344,11 +332,6 @@ func (r *gatewayReconciler) validateDaemonSetForReconcile(daemonSet *appv1.Daemo
 // validateDataplaneResourceForReconcile checks whether there is a Gateway with the same name as
 // the dataplane resource (Deployment or DaemonSet) and the resource is owned by us.
 func (r *gatewayReconciler) validateDataplaneResourceForReconcile(obj client.Object) bool {
-	// we don't watch dataplane resources in legacy mode
-	if config.DataplaneMode != config.DataplaneModeManaged {
-		return false
-	}
-
 	// is the dataplane resource owned by us?
 	val, ok := obj.GetLabels()[opdefault.OwnedByLabelKey]
 	if !ok || val != opdefault.OwnedByLabelValue {
@@ -440,7 +423,4 @@ func secretGatewayIndexFunc(o client.Object) []string {
 	return secretReferences
 }
 
-func (r *gatewayReconciler) Terminate() {
-	r.terminating = true
-	r.eventCh.Put()
-}
+func (r *gatewayReconciler) Name() ControllerName { return GatewayControllerName }

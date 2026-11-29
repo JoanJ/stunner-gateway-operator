@@ -1,34 +1,30 @@
 package renderer
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
-	// "github.com/go-logr/logr"
-	// apiv1 "k8s.io/api/core/v1"
-	// "k8s.io/apimachinery/pkg/runtime"
-	// ctlr "sigs.k8s.io/controller-runtime"
-	// "sigs.k8s.io/controller-runtime/pkg/manager" corev1 "k8s.io/api/core/v1"
+	appv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
-	gwapiv1a2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
-	"github.com/l7mp/stunner-gateway-operator/internal/config"
-	"github.com/l7mp/stunner-gateway-operator/internal/store"
-	opdefault "github.com/l7mp/stunner-gateway-operator/pkg/config"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/config"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
+	opdefault "github.com/l7mp/stunner-gateway-operator/v2/pkg/config"
+	stnrapiv2 "github.com/l7mp/stunner/v2/pkg/apis/v2"
 )
 
-// maxConds is the maximum number of conditions that can be stored at one in a Gateway object
+// maxGwayStatusConds is the maximum number of conditions stored in a Gateway status.
 const maxGwayStatusConds = 8
 
 type portMap map[int]bool
 
 func (r *renderer) getGateways4Class(c *RenderContext) []*gwapiv1.Gateway {
-	// r.log.V(4).Info("getGateways4Class", "gateway-class", store.GetObjectKey(c.gc))
-
 	ret := []*gwapiv1.Gateway{}
 
 	for _, g := range store.Gateways.GetAll() {
@@ -58,18 +54,18 @@ func pruneGatewayStatusConds(gw *gwapiv1.Gateway) *gwapiv1.Gateway {
 }
 
 func isListenerConflicted(l *gwapiv1.Listener, udpPorts portMap, tcpPorts portMap) bool {
-	switch l.Protocol {
-	case "UDP", "DTLS", "TURN-UDP", "TURN-DTLS":
-		_, ok := udpPorts[int(l.Port)]
-		udpPorts[int(l.Port)] = true
-		return ok
-	case "TCP", "TLS", "TURN-TCP", "TURN-TLS":
-		_, ok := tcpPorts[int(l.Port)]
-		tcpPorts[int(l.Port)] = true
-		return ok
+	proto, _, err := getProtocol(l.Protocol)
+	if err != nil {
+		// unknown protocol
+		return false
 	}
-	// unknown protocol
-	return false
+	ports := tcpPorts
+	if proto == stnrapiv2.ProtocolUDP || proto == stnrapiv2.ProtocolDTLS {
+		ports = udpPorts
+	}
+	_, ok := ports[int(l.Port)]
+	ports[int(l.Port)] = true
+	return ok
 }
 
 // gateway status: set accepted to true and programmed to pending
@@ -87,12 +83,16 @@ func initGatewayStatus(gw *gwapiv1.Gateway, reason error) {
 				config.ControllerName),
 		})
 	} else {
+		cause := gwapiv1.GatewayReasonPending
+		if pe := (*ParametersError)(nil); errors.As(reason, &pe) {
+			cause = pe.Reason
+		}
 		meta.SetStatusCondition(&gw.Status.Conditions, metav1.Condition{
 			Type:               string(gwapiv1.GatewayConditionAccepted),
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: gw.Generation,
 			LastTransitionTime: metav1.Now(),
-			Reason:             string(gwapiv1.GatewayReasonPending),
+			Reason:             string(cause),
 			Message:            reason.Error(),
 		})
 	}
@@ -108,36 +108,61 @@ func initGatewayStatus(gw *gwapiv1.Gateway, reason error) {
 
 	// reinit listener statuses
 	gw.Status.Listeners = gw.Status.Listeners[:0]
-	groupgwapiv1a2 := gwapiv1.Group(gwapiv1a2.GroupVersion.Group)
-	groupstnrv1 := gwapiv1.Group(stnrgwv1.GroupVersion.Group)
+	// RouteGroupKind names a group and a kind, with no version: the official UDPRoute and
+	// TCPRoute live in one group whichever version the cluster serves them at.
+	groupGwAPI := gwapiv1.Group(gwapiv1.GroupVersion.Group)
+	groupStunner := gwapiv1.Group(stnrgwv1.GroupVersion.Group)
 
 	for _, l := range gw.Spec.Listeners {
 		gw.Status.Listeners = append(gw.Status.Listeners,
 			gwapiv1.ListenerStatus{
 				Name: l.Name,
 				SupportedKinds: []gwapiv1.RouteGroupKind{{
-					Group: &groupgwapiv1a2,
+					Group: &groupGwAPI,
 					Kind:  gwapiv1.Kind("UDPRoute"),
 				}, {
-					Group: &groupstnrv1,
+					Group: &groupStunner,
 					Kind:  gwapiv1.Kind("UDPRoute"),
+				}, {
+					Group: &groupGwAPI,
+					Kind:  gwapiv1.Kind("TCPRoute"),
+				}, {
+					Group: &groupStunner,
+					Kind:  gwapiv1.Kind("TCPRoute"),
 				}},
 				Conditions: []metav1.Condition{},
 			})
+		// TURNRoute is optional: supported only when the cluster serves its CRD
+		if config.TURNRouteServed {
+			ls := &gw.Status.Listeners[len(gw.Status.Listeners)-1]
+			ls.SupportedKinds = append(ls.SupportedKinds, gwapiv1.RouteGroupKind{
+				Group: &groupStunner,
+				Kind:  gwapiv1.Kind("TURNRoute"),
+			})
+		}
 	}
 }
 
+// setGatewayStatusProgrammed sets the addresses and the Programmed condition of a Gateway: False
+// (Invalid) on an error, False (AddressNotAssigned) while a listener has no public address, False
+// (Pending) when the rollout of the dataplane Deployment, as last seen by the watch, got stuck,
+// True otherwise. A stuck rollout is one whose new pods never became available within the
+// progress deadline (unschedulable, image pull, crash loop, failing readiness: the pods tell which)
+// or cannot even be created: the old pods keep serving with the previous settings, so the change
+// of the pod template never takes effect. A rollout in progress is "ready soon" and a DaemonSet
+// does not report a stuck rollout, so neither turns the condition False.
 func setGatewayStatusProgrammed(gw *gwapiv1.Gateway, err error, pubAddrs []gwAddrPort) {
+	cond := metav1.Condition{
+		Type:               string(gwapiv1.GatewayConditionProgrammed),
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: gw.Generation,
+		LastTransitionTime: metav1.Now(),
+	}
 	if err != nil {
-		meta.SetStatusCondition(&gw.Status.Conditions, metav1.Condition{
-			Type:               string(gwapiv1.GatewayConditionProgrammed),
-			Status:             metav1.ConditionFalse,
-			ObservedGeneration: gw.Generation,
-			LastTransitionTime: metav1.Now(),
-			Reason:             string(gwapiv1.GatewayReasonInvalid),
-			Message: fmt.Sprintf("error processing gateway by controller %s: %s",
-				config.ControllerName, err.Error()),
-		})
+		cond.Reason = string(gwapiv1.GatewayReasonInvalid)
+		cond.Message = fmt.Sprintf("error processing gateway by controller %s: %s",
+			config.ControllerName, err.Error())
+		meta.SetStatusCondition(&gw.Status.Conditions, cond)
 		return
 	}
 
@@ -160,25 +185,32 @@ func setGatewayStatusProgrammed(gw *gwapiv1.Gateway, err error, pubAddrs []gwAdd
 		}}
 	}
 
-	if progd {
-		meta.SetStatusCondition(&gw.Status.Conditions, metav1.Condition{
-			Type:               string(gwapiv1.GatewayConditionProgrammed),
-			Status:             metav1.ConditionTrue,
-			ObservedGeneration: gw.Generation,
-			LastTransitionTime: metav1.Now(),
-			Reason:             string(gwapiv1.GatewayConditionProgrammed),
-			Message:            "dataplane configuration successfully rendered",
-		})
-	} else {
-		meta.SetStatusCondition(&gw.Status.Conditions, metav1.Condition{
-			Type:               string(gwapiv1.GatewayConditionProgrammed),
-			Status:             metav1.ConditionFalse,
-			ObservedGeneration: gw.Generation,
-			LastTransitionTime: metav1.Now(),
-			Reason:             string(gwapiv1.GatewayReasonAddressNotAssigned),
-			Message:            "no public address found for at least one listener",
-		})
+	stuck := ""
+	if dep := store.Deployments.GetObject(store.GetNamespacedName(gw)); dep != nil && !isManagedDataplaneDisabled(gw) {
+		for _, c := range dep.Status.Conditions {
+			switch {
+			case c.Type == appv1.DeploymentReplicaFailure && c.Status == corev1.ConditionTrue:
+				stuck = "the dataplane pods cannot be created: " + c.Message
+			case c.Type == appv1.DeploymentProgressing && c.Status == corev1.ConditionFalse && stuck == "":
+				stuck = "the new dataplane pods did not become available within the progress " +
+					"deadline, the old pods keep serving with the previous settings (the pods tell why)"
+			}
+		}
 	}
+
+	switch {
+	case !progd:
+		cond.Reason = string(gwapiv1.GatewayReasonAddressNotAssigned)
+		cond.Message = "no public address found for at least one listener"
+	case stuck != "":
+		cond.Reason = string(gwapiv1.GatewayReasonPending)
+		cond.Message = stuck
+	default:
+		cond.Status = metav1.ConditionTrue
+		cond.Reason = string(gwapiv1.GatewayConditionProgrammed)
+		cond.Message = "dataplane configuration successfully rendered"
+	}
+	meta.SetStatusCondition(&gw.Status.Conditions, cond)
 }
 
 // listener status
@@ -191,9 +223,8 @@ func getStatus4Listener(gw *gwapiv1.Gateway, l *gwapiv1.Listener) *gwapiv1.Liste
 	return nil
 }
 
-// sets "Detached" to true with reason "UnsupportedProtocol" or false, depending on "accepted"
-// sets ResolvedRefs to true
-// sets "Ready" to <ready> depending on "ready"
+// setListenerStatus sets the Accepted, Conflicted and ResolvedRefs conditions and the number of
+// attached routes of a listener.
 func setListenerStatus(gw *gwapiv1.Gateway, l *gwapiv1.Listener, err error, conflicted bool, routes int) {
 	s := getStatus4Listener(gw, l)
 	if s == nil {
@@ -203,9 +234,7 @@ func setListenerStatus(gw *gwapiv1.Gateway, l *gwapiv1.Listener, err error, conf
 
 	setListenerStatusAccepted(gw, s, err)
 	setListenerStatusConflicted(gw, s, conflicted)
-	setListenerStatusResolvedRefs(gw, s)
-	// listener ready status deprecated
-	// setListenerStatusReady(gw, s, ready)
+	setListenerStatusResolvedRefs(gw, s, err)
 	s.AttachedRoutes = int32(routes)
 }
 
@@ -228,6 +257,24 @@ func setListenerStatusAccepted(gw *gwapiv1.Gateway, s *gwapiv1.ListenerStatus, r
 			LastTransitionTime: metav1.Now(),
 			Reason:             string(gwapiv1.ListenerReasonUnsupportedProtocol),
 			Message:            "unsupported protocol",
+		})
+	case IsNonCriticalError(reason, UnsupportedSRT):
+		meta.SetStatusCondition(&s.Conditions, metav1.Condition{
+			Type:               string(gwapiv1.ListenerConditionAccepted),
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: gw.Generation,
+			LastTransitionTime: metav1.Now(),
+			Reason:             string(gwapiv1.ListenerReasonUnsupportedProtocol),
+			Message:            reason.Error(),
+		})
+	case IsNonCriticalError(reason, InvalidCertificateRef):
+		meta.SetStatusCondition(&s.Conditions, metav1.Condition{
+			Type:               string(gwapiv1.ListenerConditionAccepted),
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: gw.Generation,
+			LastTransitionTime: metav1.Now(),
+			Reason:             string(gwapiv1.ListenerReasonAccepted),
+			Message:            "listener accepted",
 		})
 	case reason != nil:
 		meta.SetStatusCondition(&s.Conditions, metav1.Condition{
@@ -272,35 +319,25 @@ func setListenerStatusConflicted(gw *gwapiv1.Gateway, s *gwapiv1.ListenerStatus,
 	}
 }
 
-func setListenerStatusResolvedRefs(gw *gwapiv1.Gateway, s *gwapiv1.ListenerStatus) {
+func setListenerStatusResolvedRefs(gw *gwapiv1.Gateway, s *gwapiv1.ListenerStatus, reason error) {
+	if IsNonCriticalError(reason, InvalidCertificateRef) {
+		meta.SetStatusCondition(&s.Conditions, metav1.Condition{
+			Type:               string(gwapiv1.ListenerConditionResolvedRefs),
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: gw.Generation,
+			LastTransitionTime: metav1.Now(),
+			Reason:             string(gwapiv1.ListenerReasonInvalidCertificateRef),
+			Message:            "at least one certificate reference failed to be successfully resolved",
+		})
+		return
+	}
+
 	meta.SetStatusCondition(&s.Conditions, metav1.Condition{
 		Type:               string(gwapiv1.ListenerConditionResolvedRefs),
 		Status:             metav1.ConditionTrue,
 		ObservedGeneration: gw.Generation,
 		LastTransitionTime: metav1.Now(),
 		Reason:             string(gwapiv1.ListenerReasonResolvedRefs),
-		Message:            "listener object references sucessfully resolved",
+		Message:            "listener object references successfully resolved",
 	})
 }
-
-// func setListenerStatusReady(gw *gwapiv1.Gateway, s *gwapiv1.ListenerStatus, ready bool) {
-// 	if ready {
-// 		meta.SetStatusCondition(&s.Conditions, metav1.Condition{
-// 			Type:               string(gwapiv1.ListenerConditionReady),
-// 			Status:             metav1.ConditionTrue,
-// 			ObservedGeneration: gw.Generation,
-// 			LastTransitionTime: metav1.Now(),
-// 			Reason:             string(gwapiv1.ListenerReasonReady),
-// 			Message:            "public address found for gateway",
-// 		})
-// 	} else {
-// 		meta.SetStatusCondition(&s.Conditions, metav1.Condition{
-// 			Type:               string(gwapiv1.ListenerConditionReady),
-// 			Status:             metav1.ConditionFalse,
-// 			ObservedGeneration: gw.Generation,
-// 			LastTransitionTime: metav1.Now(),
-// 			Reason:             string(gwapiv1.ListenerReasonPending),
-// 			Message:            "public address pending",
-// 		})
-// 	}
-// }

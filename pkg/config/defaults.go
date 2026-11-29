@@ -8,14 +8,14 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	stnrconfv1 "github.com/l7mp/stunner/pkg/apis/v1"
+	stnrapiv2 "github.com/l7mp/stunner/v2/pkg/apis/v2"
 )
 
 // Labeling rules
-// - all top-level resources (Service, Deployment, ConfigMap) are labeled with "OwnedByLabelKey:OwnedByLabelValue"
+// - all top-level resources (Service, Deployment, DaemonSet) are labeled with "OwnedByLabelKey:OwnedByLabelValue"
 // - additional mandatory labels are "RelatedGatewayKey:Gateway.GetName()" and "RelatedGatewayNamespace:Gateway.GetNamespace()"
 // - Deployment pods are labeled with "AppLabelKey:AppLabelValue" and "RelatedGatewayKey:Gateway.GetName()" and "RelatedGatewayNamespace:Gateway.GetNamespace()"
-// - all resources must have an owner-reference to a Gateway or a GatewayConfig (stunnerd-config ConfigMap in legacy dataplane mode) for the operator to pick them up
+// - all resources must have an owner-reference to a Gateway for the operator to pick them up
 
 const (
 	// DefaultControllerName is a unique identifier which indicates this operator's name.
@@ -24,72 +24,46 @@ const (
 	// DefaultDataplaneName is the name of the default Dataplane to use when no dataplane is specified explicitly.
 	DefaultDataplaneName = "default"
 
-	// DefaultDataplaneMode is the default dataplane mode.
-	DefaultDataplaneMode = "managed"
-
-	// DefaultEndpointSliceAvailable enables the EndpointSlice controller.
-	DefaultEndpointSliceAvailable = true
-
 	// DefaultEnableFinalizer controls whether to enable the operator finalizer.
 	DefaultEnableFinalizer = false
 
 	// OwnedByLabelKey is the name of the label that is used to mark resources (Services,
-	// ConfigMaps, and Deployments) dynamically created and maintained by the operator. Note
+	// Deployments and DaemonSets) dynamically created and maintained by the operator. Note
 	// that the Deployments and Services created by the operator will have both the AppLabelKey
 	// and the OwnedByLabelKey labels set.
-	OwnedByLabelKey = stnrconfv1.DefaultOwnedByLabelKey
+	OwnedByLabelKey = stnrapiv2.DefaultOwnedByLabelKey
 
 	// OwnedByLabelValue is the value of OwnedByLabelKey to indicate that a resource is
 	// maintained by the operator.
-	OwnedByLabelValue = stnrconfv1.DefaultOwnedByLabelValue
+	OwnedByLabelValue = stnrapiv2.DefaultOwnedByLabelValue
 
-	// RelatedGatewayKey is the name of the label that is used to tie a LoadBalancer service, a
-	// STUNner dataplane ConfigMap, or a stunnerd Deployment (in managed mode) to a
-	// Gateway. The value is either a singular pair of a namespace and name when of the related
-	// Gateway (in the form "namespace/name", mostly used for associating a LB Service to a
-	// Gateway) or GatewayConfig (used for ConfigMaps storing STUNner dataplane configs in
-	// legacy mode, which usually belong to multiple Gateways).
-	RelatedGatewayKey = stnrconfv1.DefaultRelatedGatewayKey
+	// RelatedGatewayKey is the name of the label that is used to tie a LoadBalancer service or a
+	// stunnerd Deployment or DaemonSet to a Gateway. As a label its value is the name of the
+	// related Gateway, as an annotation it is the "namespace/name" of the Gateway.
+	RelatedGatewayKey = stnrapiv2.DefaultRelatedGatewayKey
 
 	// RelatedGatewayNamespace is the name of the label that is used to tie a LoadBalancer
-	// service, a STUNner dataplane ConfigMap, or a stunnerd Deployment (in managed mode) to a
-	// Gateway. The value is the namespace of the related Gateway.
-	RelatedGatewayNamespace = stnrconfv1.DefaultRelatedGatewayNamespace
+	// service or a stunnerd Deployment or DaemonSet to a Gateway. The value is the namespace of the related Gateway.
+	RelatedGatewayNamespace = stnrapiv2.DefaultRelatedGatewayNamespace
 
 	// AppLabelKey defines the label used to mark the pods of the stunnerd Deployment.
-	AppLabelKey = stnrconfv1.DefaultAppLabelKey
+	AppLabelKey = stnrapiv2.DefaultAppLabelKey
 
 	// AppLabelValue defines the label value used to mark the pods of the stunnerd deployment.
-	AppLabelValue = stnrconfv1.DefaultAppLabelValue
+	AppLabelValue = stnrapiv2.DefaultAppLabelValue
 
 	// ServiceTypeAnnotationKey defines the type of the service created to expose each Gateway
-	// to external clients. Can be either `None` (no service created), `ClusterIP`, `NodePort`,
-	// `ExternalName` or `LoadBalancer`. Default is `LoadBalancer`.
+	// to external clients. Can be either `ClusterIP`, `NodePort` or `LoadBalancer`. Default is
+	// `LoadBalancer`.
 	ServiceTypeAnnotationKey = "stunner.l7mp.io/service-type"
 
 	// DefaultServiceType defines the default type of services created to expose each Gateway
 	// to external clients.
 	DefaultServiceType = corev1.ServiceTypeLoadBalancer
 
-	// // GatewayManagedLabelValue indicates that the object's lifecycle is managed by
-	// // the gateway controller.
-	// GatewayManagedLabelValue = "gateway"
-
-	// DefaultConfigMapName names a ConfigMap by the operator to render the stunnerd
-	// config file.
-	DefaultConfigMapName = "stunnerd-config"
-
 	// DefaultStunnerdInstanceName specifies the name of the stunnerd instance managed by the
 	// operator.
 	DefaultStunnerdInstanceName = "stunner-daemon"
-
-	// DefaultStunnerdConfigfileName defines the file name under which the generated configfile
-	// will appear in the filesystem of the stunnerd pods. This is also the key on the
-	// ConfigMap that maintains the stunnerd config.
-	DefaultStunnerdConfigfileName = "stunnerd.conf"
-
-	// DefaultEnableEndpointDiscovery enables EDS for finding the UDP-route backend endpoints.
-	DefaultEnableEndpointDiscovery = true
 
 	// DefaultEnableRelayToClusterIP allows clients to create transport relay connections to the
 	// ClusterIP of a service.
@@ -98,6 +72,15 @@ const (
 	// DefaultThrottleTimeout is the default time interval to wait between subsequent config
 	// renders.
 	DefaultThrottleTimeout = 250 * time.Millisecond
+
+	// DefaultStartupRenderTimeout bounds how long a freshly elected operator waits for every
+	// controller to report its first reconcile before it renders anyway. It only expires on a
+	// cluster where some controller has nothing to reconcile.
+	DefaultStartupRenderTimeout = 5 * time.Second
+
+	// DefaultLeaderElectionID is the name of the Lease the operator replicas compete for. It
+	// is shared with the clients that look the leader up in the Lease.
+	DefaultLeaderElectionID = stnrapiv2.DefaultLeaderElectionID
 
 	// DefaultMetricsPortName defines the name of the container-port used to expose the metrics
 	// endpoint (if enabled).
@@ -138,6 +121,16 @@ const (
 	// https://github.com/l7mp/stunner/issues/137.
 	NodePortAnnotationKey = "stunner.l7mp.io/nodeport"
 
+	// ManagedLabelsAnnotationKey is the name of the LoadBalancer service annotation that lists
+	// the labels added by the operator from the GatewayConfig, so that these can be removed when
+	// they are deleted from the GatewayConfig.
+	ManagedLabelsAnnotationKey = "stunner.l7mp.io/managed-labels"
+
+	// ManagedAnnotationsAnnotationKey is the name of the LoadBalancer service annotation that
+	// lists the annotations added by the operator from the GatewayConfig and the Gateway, so
+	// that these can be removed when they are deleted from the GatewayConfig or the Gateway.
+	ManagedAnnotationsAnnotationKey = "stunner.l7mp.io/managed-annotations"
+
 	// TargetPortAnnotationKey is the name(key) of the Gateway annotation that is used to select
 	// particular targetports per listener for the LB service, see
 	// https://github.com/l7mp/stunner/issues/137.
@@ -155,7 +148,7 @@ const (
 	// exposing the health-check port.
 	DisableHealthCheckExposeAnnotationValue = "true"
 
-	// DisableSessionAffiffinityAnnotationKey is a Gateway annotation to prevent STUNner from
+	// DisableSessionAffinityAnnotationKey is a Gateway annotation to prevent STUNner from
 	// applying the sessionAffinity=client setting in the LB service. Normally this setting
 	// improves stability by ensuring that TURN sessions are pinned to the right dataplane
 	// pod. However, certain ingress controllers (in particular, Oracle Kubernetes) reject UDP
@@ -164,11 +157,11 @@ const (
 	// Gateway will remove this setting from the LB Service created STUNner for the Gateway in
 	// order to improve compatibility with Kubernetes deployments that reject it. Default is to
 	// apply the session affinity setting.
-	DisableSessionAffiffinityAnnotationKey = "stunner.l7mp.io/disable-session-affinity"
+	DisableSessionAffinityAnnotationKey = "stunner.l7mp.io/disable-session-affinity"
 
-	// DisableSessionAffiffinityAnnotationValue is the value that can be used to remove
+	// DisableSessionAffinityAnnotationValue is the value that can be used to remove
 	// session-affinity settings from the LB service.
-	DisableSessionAffiffinityAnnotationValue = "true"
+	DisableSessionAffinityAnnotationValue = "true"
 
 	// EnableRelayAddressDiscoveryAnnotationKey is a Gateway annotation to allow STUNner to
 	// discover the public address of the node it is scheduled to run on. By default the relay
@@ -186,20 +179,48 @@ const (
 	// address discovery.
 	EnableRelayAddressDiscoveryAnnotationValue = "true"
 
-	// DefaultSTUNnerAddressEnvVarName is the environment variable used for configuring
-	// stunnerd default listener address.
-	DefaultSTUNnerAddressEnvVarName string = "$" + stnrconfv1.DefaultEnvVarAddr
+	// PQCModeAnnotationKey is the Gateway annotation key that sets the post-quantum key
+	// exchange policy of the Gateway's TLS and DTLS listeners (premium): "default" serves the
+	// default TLS and DTLS settings, "preferred" prefers a post-quantum encryption but admits
+	// legacy clients, and "enforced" forces it.
+	PQCModeAnnotationKey = "stunner.l7mp.io/pqc-mode"
 
-	// NodeAddressPlaceholder is used internally by the operator to let the renderer to signal
-	// to the CDS server's config patcher to replace the listener address with the node
-	// external IP.
-	NodeAddressPlaceholder = stnrconfv1.DefaultNodeAddressPlaceholder
+	// RelayAddressFamilyAnnotationKey is the Gateway annotation key that sets the address family
+	// of the relay the Gateway's TURN servers allocate for a client that requests none
+	// (premium): "auto" follows the family of the client's connection, "ipv4" allocates IPv4.
+	// Setting, changing or removing it restarts the TURN servers of the Gateway, which drops
+	// their sessions.
+	RelayAddressFamilyAnnotationKey = "stunner.l7mp.io/relay-address-family"
+
+	// DefaultSTUNnerAddressEnvVarName is the environment variable holding the pod's IP address,
+	// the relay address of the rendered clusters.
+	DefaultSTUNnerAddressEnvVarName string = "$" + stnrapiv2.DefaultEnvVarAddr
+
+	// DefaultSTUNnerAddrsEnvVarName is the environment variable holding the pod's IP addresses
+	// (both families in a dual-stack deployment).
+	DefaultSTUNnerAddrsEnvVarName string = "$" + stnrapiv2.DefaultEnvVarAddrs
+
+	// NodeAddressVar is the relay address the CDS server expands, for each dataplane pod, to the
+	// external address of the pod's node.
+	NodeAddressVar = "$" + stnrapiv2.DefaultEnvVarNodeAddr
 )
 
 var (
 	// DefaultHealthCheckEndpoint is the default URI at which health-check requests are served.
-	DefaultHealthCheckEndpoint = fmt.Sprintf("http://:%d", stnrconfv1.DefaultHealthCheckPort)
+	DefaultHealthCheckEndpoint = fmt.Sprintf("http://:%d", stnrapiv2.DefaultHealthCheckPort)
 
 	// DefaultMetricsEndpoint is the default URI at which metrics scaping requests are served.
-	DefaultMetricsEndpoint = fmt.Sprintf("http://:%d/metrics", stnrconfv1.DefaultMetricsPort)
+	DefaultMetricsEndpoint = fmt.Sprintf("http://:%d/metrics", stnrapiv2.DefaultMetricsPort)
+
+	// DefaultLabelFilter is the list of label keys that are NOT propagated from a Gateway to
+	// the Deployment that the operator creates for it; see
+	// https://github.com/l7mp/stunner-gateway-operator/issues/70.
+	DefaultLabelFilter = []string{
+		"applyset.kubernetes.io/part-of",
+		"applyset.k8s.io/part-of",
+		"app.kubernetes.io/managed-by",
+		"argocd.argoproj.io/instance",
+		"kustomize.toolkit.fluxcd.io/name",
+		"kustomize.toolkit.fluxcd.io/namespace",
+	}
 )

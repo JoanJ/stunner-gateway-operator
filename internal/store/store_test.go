@@ -2,8 +2,11 @@ package store
 
 import (
 	// "fmt"
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
+	"sync"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -193,4 +196,127 @@ func TestStore(t *testing.T) {
 	assert.Nil(t, o, "get fails")
 	o = s.Get(GetNameFromKey("default/s3"))
 	assert.Nil(t, o, "get fails")
+}
+
+func TestFilterLabels(t *testing.T) {
+	log := logr.Discard()
+
+	t.Run("empty input", func(t *testing.T) {
+		out := FilterLabels(nil, []string{"applyset.kubernetes.io/part-of"}, log)
+		assert.Empty(t, out)
+	})
+
+	t.Run("empty filter", func(t *testing.T) {
+		in := map[string]string{"a": "1", "b": "2"}
+		out := FilterLabels(in, nil, log)
+		assert.Equal(t, in, out)
+	})
+
+	t.Run("filter hits", func(t *testing.T) {
+		in := map[string]string{
+			"applyset.kubernetes.io/part-of": "applyset-main",
+			"app.kubernetes.io/managed-by":   "Helm",
+			"keep-me":                        "yes",
+		}
+		out := FilterLabels(in, []string{
+			"applyset.kubernetes.io/part-of",
+			"app.kubernetes.io/managed-by",
+		}, log)
+		assert.Len(t, out, 1)
+		assert.Equal(t, "yes", out["keep-me"])
+		_, ok := out["applyset.kubernetes.io/part-of"]
+		assert.False(t, ok, "applyset key stripped")
+		_, ok = out["app.kubernetes.io/managed-by"]
+		assert.False(t, ok, "managed-by key stripped")
+	})
+
+	t.Run("filter misses", func(t *testing.T) {
+		in := map[string]string{"a": "1", "b": "2"}
+		out := FilterLabels(in, []string{"not-present"}, log)
+		assert.Equal(t, in, out)
+	})
+
+	t.Run("input not mutated", func(t *testing.T) {
+		in := map[string]string{
+			"applyset.kubernetes.io/part-of": "x",
+			"keep-me":                        "yes",
+		}
+		_ = FilterLabels(in, []string{"applyset.kubernetes.io/part-of"}, log)
+		_, ok := in["applyset.kubernetes.io/part-of"]
+		assert.True(t, ok, "input map preserved")
+		assert.Len(t, in, 2)
+	})
+}
+
+// TestStoreObjectsResetNoDeadlock guards against a regression where Objects()
+// re-acquired the read lock while already holding it (it sized its result slice
+// via Len(), which RLocks again). A concurrent Reset() writer queuing for the
+// write lock would then block that re-entrant RLock forever, since Go's RWMutex
+// starves new readers once a writer is waiting, deadlocking the renderer
+// (Objects) against the reconciler (Reset). Readers and writers hammer the same
+// store concurrently; without the fix this never completes and the watchdog
+// fires.
+func TestStoreObjectsResetNoDeadlock(t *testing.T) {
+	s := NewStore()
+	s.Reset([]client.Object{&o1, &o2, &o3})
+
+	const workers = 50
+	const iters = 200
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(2)
+			// readers: the renderer path, Objects()
+			go func() {
+				defer wg.Done()
+				for j := 0; j < iters; j++ {
+					s.Objects()
+				}
+			}()
+			// writers: the reconciler path, Reset()
+			go func() {
+				defer wg.Done()
+				for j := 0; j < iters; j++ {
+					s.Reset([]client.Object{&o1, &o2, &o3})
+				}
+			}()
+		}
+		wg.Wait()
+	}()
+
+	select {
+	case <-done:
+		// completed without deadlocking: confirm Objects() still returns sanely
+		assert.Len(t, s.Objects(), 3, "objects after concurrent access")
+	case <-time.After(10 * time.Second):
+		t.Fatal("deadlock: concurrent Objects()/Reset() did not complete; Objects() likely re-acquires the read lock it already holds")
+	}
+}
+
+func TestFormatManagedKeys(t *testing.T) {
+	assert.Equal(t, "", FormatManagedKeys(nil), "nil")
+	assert.Equal(t, "", FormatManagedKeys(map[string]string{}), "empty")
+	assert.Equal(t, "a,b,example.com/c", FormatManagedKeys(map[string]string{
+		"example.com/c": "3", "b": "2", "a": "1",
+	}), "sorted keys")
+}
+
+func TestPruneManagedKeys(t *testing.T) {
+	labels := map[string]string{"keep": "v", "stale": "v", "external": "v"}
+	PruneManagedKeys(labels, "keep,stale", "keep")
+	assert.Equal(t, map[string]string{"keep": "v", "external": "v"}, labels, "stale label removed")
+
+	labels = map[string]string{"stale": "v", "external": "v"}
+	PruneManagedKeys(labels, "stale", "")
+	assert.Equal(t, map[string]string{"external": "v"}, labels, "all managed labels removed")
+
+	labels = map[string]string{"external": "v"}
+	PruneManagedKeys(labels, "", "new")
+	assert.Equal(t, map[string]string{"external": "v"}, labels, "untracked")
+
+	var nilLabels map[string]string
+	assert.NotPanics(t, func() { PruneManagedKeys(nilLabels, "a", "") }, "nil map")
 }

@@ -10,9 +10,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
-	"github.com/l7mp/stunner-gateway-operator/internal/testutils"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/testutils"
+	stnrapiv2 "github.com/l7mp/stunner/v2/pkg/apis/v2"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
 )
 
 func TestRenderAuthRender(t *testing.T) {
@@ -35,6 +36,7 @@ func TestRenderAuthRender(t *testing.T) {
 				assert.NoError(t, err, "renderAuth")
 
 				assert.Equal(t, testutils.TestRealm, auth.Realm, "realm")
+				assert.Equal(t, "default", auth.Name, "auth name")
 				assert.Equal(t, "static", auth.Type, "auth-type")
 				assert.Equal(t, testutils.TestUsername, auth.Credentials["username"],
 					"username")
@@ -144,14 +146,14 @@ func TestRenderAuthRender(t *testing.T) {
 			},
 		},
 		{
-			name: "auth type alias: static - ok",
+			name: "auth type alias: plaintext errs",
 			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
 			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
 			gws:  []gwapiv1.Gateway{},
 			svcs: []corev1.Service{},
 			prep: func(c *renderTestConfig) {
 				w := testutils.TestGwConfig.DeepCopy()
-				*w.Spec.AuthType = "static"
+				*w.Spec.AuthType = "plaintext"
 				u, p := "testuser", "testpasswd"
 				w.Spec.Username = &u
 				w.Spec.Password = &p
@@ -164,16 +166,13 @@ func TestRenderAuthRender(t *testing.T) {
 				c.gwConf, err = r.getGatewayConfig4Class(c)
 				assert.NoError(t, err, "gw-conf found")
 
-				auth, err := r.renderAuth(c)
-				assert.NoError(t, err, "renderAuth")
-
-				assert.Equal(t, "static", auth.Type, "auth-type")
-				assert.Equal(t, "testuser", auth.Credentials["username"], "username")
-				assert.Equal(t, "testpasswd", auth.Credentials["password"], "password")
+				_, err = r.renderAuth(c)
+				assert.Error(t, err, "auth-type")
+				assert.True(t, IsCritical(err), "critical err")
 			},
 		},
 		{
-			name: "lonterm no-secret errs",
+			name: "ephemeral no-secret errs",
 			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
 			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
 			gws:  []gwapiv1.Gateway{},
@@ -197,7 +196,7 @@ func TestRenderAuthRender(t *testing.T) {
 			},
 		},
 		{
-			name: "auth type alias: timewindowed - ok",
+			name: "auth type alias: timewindowed errs",
 			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
 			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
 			gws:  []gwapiv1.Gateway{},
@@ -217,17 +216,13 @@ func TestRenderAuthRender(t *testing.T) {
 				c.gwConf, err = r.getGatewayConfig4Class(c)
 				assert.NoError(t, err, "gw-conf found")
 
-				auth, err := r.renderAuth(c)
-				assert.NoError(t, err, "renderAuth")
-
-				assert.Equal(t, "dummy", auth.Realm, "realm")
-				assert.Equal(t, "ephemeral", auth.Type, "auth-type")
-				assert.Equal(t, "dummy", auth.Credentials["secret"], "secret")
-
+				_, err = r.renderAuth(c)
+				assert.Error(t, err, "auth-type")
+				assert.True(t, IsCritical(err), "critical err")
 			},
 		},
 		{
-			name: "auth type alias: ephemeral - ok",
+			name: "auth type alias: longterm errs",
 			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
 			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
 			gws:  []gwapiv1.Gateway{},
@@ -235,7 +230,7 @@ func TestRenderAuthRender(t *testing.T) {
 			prep: func(c *renderTestConfig) {
 				w := testutils.TestGwConfig.DeepCopy()
 				*w.Spec.Realm = "dummy"
-				*w.Spec.AuthType = "timewindowed"
+				*w.Spec.AuthType = "longterm"
 				s := "dummy"
 				w.Spec.SharedSecret = &s
 				c.cfs = []stnrgwv1.GatewayConfig{*w}
@@ -247,13 +242,9 @@ func TestRenderAuthRender(t *testing.T) {
 				c.gwConf, err = r.getGatewayConfig4Class(c)
 				assert.NoError(t, err, "gw-conf found")
 
-				auth, err := r.renderAuth(c)
-				assert.NoError(t, err, "renderAuth")
-
-				assert.Equal(t, "dummy", auth.Realm, "realm")
-				assert.Equal(t, "ephemeral", auth.Type, "auth-type")
-				assert.Equal(t, "dummy", auth.Credentials["secret"], "secret")
-
+				_, err = r.renderAuth(c)
+				assert.Error(t, err, "auth-type")
+				assert.True(t, IsCritical(err), "critical err")
 			},
 		},
 		// external auth tests
@@ -332,6 +323,184 @@ func TestRenderAuthRender(t *testing.T) {
 				assert.Equal(t, "ephemeral", auth.Type, "auth-type")
 				assert.Equal(t, "ext-secret", auth.Credentials["secret"],
 					"secret")
+			},
+		},
+		{
+			name:   "ephemeral external auth with the sharedSecret key ok",
+			cls:    []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:    []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			ascrts: []corev1.Secret{testutils.TestAuthSecret},
+			prep: func(c *renderTestConfig) {
+				w := testutils.TestGwConfig.DeepCopy()
+				namespace := gwapiv1.Namespace("testnamespace")
+				w.Spec.AuthRef = &gwapiv1.SecretObjectReference{
+					Namespace: &namespace,
+					Name:      gwapiv1.ObjectName("testauthsecret-ok"),
+				}
+				w.Spec.AuthType = nil
+				w.Spec.Username = nil
+				w.Spec.Password = nil
+				w.Spec.SharedSecret = nil
+				c.cfs = []stnrgwv1.GatewayConfig{*w}
+
+				s := testutils.TestAuthSecret.DeepCopy()
+				s.Data["type"] = []byte("ephemeral")
+				delete(s.Data, "secret")
+				s.Data["sharedSecret"] = []byte("ext-shared-secret")
+				c.ascrts = []corev1.Secret{*s}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				auth, err := r.renderAuth(c)
+				assert.NoError(t, err, "renderAuth")
+				assert.Equal(t, "ephemeral", auth.Type, "auth-type")
+				assert.Equal(t, "ext-shared-secret", auth.Credentials["secret"], "secret")
+			},
+		},
+		{
+			name:   "external auth Secret of a non-Opaque type is used anyway",
+			cls:    []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:    []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			ascrts: []corev1.Secret{testutils.TestAuthSecret},
+			prep: func(c *renderTestConfig) {
+				w := testutils.TestGwConfig.DeepCopy()
+				namespace := gwapiv1.Namespace("testnamespace")
+				w.Spec.AuthRef = &gwapiv1.SecretObjectReference{
+					Namespace: &namespace,
+					Name:      gwapiv1.ObjectName("testauthsecret-ok"),
+				}
+				w.Spec.AuthType = nil
+				w.Spec.Username = nil
+				w.Spec.Password = nil
+				w.Spec.SharedSecret = nil
+				c.cfs = []stnrgwv1.GatewayConfig{*w}
+
+				s := testutils.TestAuthSecret.DeepCopy()
+				s.Type = corev1.SecretTypeTLS
+				c.ascrts = []corev1.Secret{*s}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				auth, err := r.renderAuth(c)
+				assert.NoError(t, err, "renderAuth")
+				assert.Equal(t, "static", auth.Type, "auth-type")
+				assert.Equal(t, "ext-testuser", auth.Credentials["username"], "username")
+			},
+		},
+		{
+			name:   "external auth Secret with an invalid type errs",
+			cls:    []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:    []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			ascrts: []corev1.Secret{testutils.TestAuthSecret},
+			prep: func(c *renderTestConfig) {
+				w := testutils.TestGwConfig.DeepCopy()
+				namespace := gwapiv1.Namespace("testnamespace")
+				w.Spec.AuthRef = &gwapiv1.SecretObjectReference{
+					Namespace: &namespace,
+					Name:      gwapiv1.ObjectName("testauthsecret-ok"),
+				}
+				w.Spec.AuthType = nil
+				w.Spec.Username = nil
+				w.Spec.Password = nil
+				w.Spec.SharedSecret = nil
+				c.cfs = []stnrgwv1.GatewayConfig{*w}
+
+				s := testutils.TestAuthSecret.DeepCopy()
+				s.Data["type"] = []byte("dummy")
+				c.ascrts = []corev1.Secret{*s}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				auth, err := r.renderAuth(c)
+				assert.Nil(t, auth, "no auth")
+				assert.True(t, IsCritical(err), "critical err")
+				assert.Equal(t, "invalid authentication type", err.Error(), "message")
+			},
+		},
+		{
+			name:   "static external auth Secret without a password errs",
+			cls:    []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:    []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			ascrts: []corev1.Secret{testutils.TestAuthSecret},
+			prep: func(c *renderTestConfig) {
+				w := testutils.TestGwConfig.DeepCopy()
+				namespace := gwapiv1.Namespace("testnamespace")
+				w.Spec.AuthRef = &gwapiv1.SecretObjectReference{
+					Namespace: &namespace,
+					Name:      gwapiv1.ObjectName("testauthsecret-ok"),
+				}
+				w.Spec.AuthType = nil
+				w.Spec.Username = nil
+				w.Spec.Password = nil
+				w.Spec.SharedSecret = nil
+				c.cfs = []stnrgwv1.GatewayConfig{*w}
+
+				s := testutils.TestAuthSecret.DeepCopy()
+				delete(s.Data, "password")
+				c.ascrts = []corev1.Secret{*s}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				auth, err := r.renderAuth(c)
+				assert.Nil(t, auth, "no auth")
+				assert.True(t, IsCritical(err), "critical err")
+				assert.Equal(t, "missing username and/or password for static authentication", err.Error(), "message")
+			},
+		},
+		{
+			name:   "ephemeral external auth Secret without a secret errs",
+			cls:    []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:    []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			ascrts: []corev1.Secret{testutils.TestAuthSecret},
+			prep: func(c *renderTestConfig) {
+				w := testutils.TestGwConfig.DeepCopy()
+				namespace := gwapiv1.Namespace("testnamespace")
+				w.Spec.AuthRef = &gwapiv1.SecretObjectReference{
+					Namespace: &namespace,
+					Name:      gwapiv1.ObjectName("testauthsecret-ok"),
+				}
+				w.Spec.AuthType = nil
+				w.Spec.Username = nil
+				w.Spec.Password = nil
+				w.Spec.SharedSecret = nil
+				c.cfs = []stnrgwv1.GatewayConfig{*w}
+
+				s := testutils.TestAuthSecret.DeepCopy()
+				s.Data["type"] = []byte("ephemeral")
+				delete(s.Data, "secret")
+				c.ascrts = []corev1.Secret{*s}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				auth, err := r.renderAuth(c)
+				assert.Nil(t, auth, "no auth")
+				assert.True(t, IsCritical(err), "critical err")
+				assert.Equal(t, "missing shared-secret for ephemeral authentication", err.Error(), "message")
 			},
 		},
 		{
@@ -423,6 +592,7 @@ func TestRenderAuthRender(t *testing.T) {
 
 				_, err = r.renderAuth(c)
 				assert.Error(t, err, "missing secret")
+				assert.Equal(t, "missing or invalid external authentication credentials", err.Error(), "message")
 			},
 		},
 		{
@@ -525,6 +695,57 @@ func TestRenderAuthRender(t *testing.T) {
 
 				_, err = r.renderAuth(c)
 				assert.Error(t, err, "mixed inline/external auth")
+			},
+		},
+	})
+}
+
+func TestRenderAuthSTUNMode(t *testing.T) {
+	renderTester(t, []renderTestConfig{
+		{
+			name: "STUN mode renders no credentials",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			prep: func(c *renderTestConfig) {
+				gwc := testutils.TestGwConfig.DeepCopy()
+				gwc.Spec.STUNMode = true
+				empty := ""
+				gwc.Spec.Realm = &empty
+				gwc.Spec.AuthType = &empty
+				gwc.Spec.Username = &empty
+				gwc.Spec.Password = &empty
+				c.cfs = []stnrgwv1.GatewayConfig{*gwc}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				auth, err := r.renderAuth(c)
+				assert.NoError(t, err, "renderAuth")
+				assert.Equal(t, stnrapiv2.DefaultRealm, auth.Realm, "realm")
+				assert.Equal(t, "none", auth.Type, "auth-type")
+				assert.Empty(t, auth.Credentials, "no credentials")
+			},
+		},
+		{
+			name: "STUN mode off renders the TURN credentials",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			prep: func(c *renderTestConfig) {},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				auth, err := r.renderAuth(c)
+				assert.NoError(t, err, "renderAuth")
+				assert.Equal(t, "static", auth.Type, "auth-type")
+				assert.Equal(t, testutils.TestUsername, auth.Credentials["username"], "username")
 			},
 		},
 	})

@@ -18,15 +18,16 @@ package v1
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
 func init() {
-	SchemeBuilder.Register(&GatewayConfig{}, &GatewayConfigList{})
+	SchemeBuilder.Register(func(scheme *runtime.Scheme) error {
+		scheme.AddKnownTypes(GroupVersion, &GatewayConfig{}, &GatewayConfigList{})
+		return nil
+	})
 }
-
-// Hub marks GatewayConfig.v1 as a conversion hub.
-func (*GatewayConfig) Hub() {}
 
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:categories=stunner,shortName=gwconf
@@ -63,31 +64,33 @@ type GatewayConfigSpec struct {
 	// +kubebuilder:default:="stunner.l7mp.io"
 	Realm *string `json:"realm,omitempty"`
 
-	// AuthType is the type of the STUN/TURN authentication mechanism.
+	// AuthType is the type of the STUN/TURN authentication mechanism: "static" for a fixed
+	// username/password pair, "ephemeral" for time-windowed credentials derived from a shared
+	// secret, or "none" for no authentication.
 	//
 	// +optional
-	// +kubebuilder:validation:Pattern=`^plaintext|static|longterm|ephemeral|timewindowed$`
-	// +kubebuilder:default:="plaintext"
+	// +kubebuilder:validation:Pattern=`^(static|ephemeral|none)$`
+	// +kubebuilder:default:="static"
 	AuthType *string `json:"authType,omitempty"`
 
-	// Username defines the `username` credential for "plaintext" authentication.
+	// Username defines the `username` credential for "static" authentication.
 	//
 	// +optional
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9!#$%&'*+\-.^_\x60|~]+$`
 	Username *string `json:"userName,omitempty"`
 
-	// Password defines the `password` credential for "plaintext" authentication.
+	// Password defines the `password` credential for "static" authentication.
 	//
 	// +optional
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9!#$%&'*+\-.^_\x60|~]+$`
 	Password *string `json:"password,omitempty"`
 
-	// SharedSecret defines the shared secret to be used for "longterm" authentication.
+	// SharedSecret defines the shared secret to be used for "ephemeral" authentication.
 	//
 	// +optional
 	SharedSecret *string `json:"sharedSecret,omitempty"`
 
-	// AuthLifetime defines the lifetime of "longterm" authentication credentials in seconds.
+	// AuthLifetime defines the lifetime of "ephemeral" authentication credentials in seconds.
 	//
 	// +optional
 	AuthLifetime *int32 `json:"authLifetime,omitempty"`
@@ -102,12 +105,11 @@ type GatewayConfigSpec struct {
 
 	// The referenced Secret MUST be of type Opaque and the following conditions MUST hold:
 	// - the Secret MUST contain a "type" field that MUST be set to either
-	//   "plaintext" or "longterm" (but see
-	//   https://github.com/l7mp/stunner-gateway-operator/issues/7),
-	// - if type is "plaintext" then the Secret MUST contain a "username" and a
+	//   "static", "ephemeral" or "none",
+	// - if type is "static" then the Secret MUST contain a "username" and a
 	//   "password" field that together specify the username/password pair clients can use to
 	//   authenticate with Stunner,
-	// - if type is "lonterm" then the Secret MUST contain a single field named
+	// - if type is "ephemeral" then the Secret MUST contain a single field named
 	//   "sharedSecret" or "secret" that is used to check the authenticity of time-windowed
 	//   TURN credentials.
 
@@ -123,16 +125,27 @@ type GatewayConfigSpec struct {
 	// LoadBalancerServiceAnnotations is a list of annotations that will go into the
 	// LoadBalancer services created automatically by the operator to wrap Gateways.
 	//
-	// NOTE: removing annotations from a GatewayConfig will not result in the removal of the
-	// corresponding annotations from the LoadBalancer service, in order to prevent the
-	// accidental removal of an annotation installed there by Kubernetes or the cloud
-	// provider. If you really want to remove an annotation, do this manually or simply remove
-	// all Gateways (which will remove the corresponding LoadBalancer services), update the
-	// GatewayConfig and then recreate the Gateways, so that the newly created LoadBalancer
-	// services will contain the required annotations.
+	// Invalid annotations are ignored. Removing an annotation from the GatewayConfig (or the
+	// Gateway) removes it from the LoadBalancer services as well: the operator keeps track of
+	// the annotations it has added in the "stunner.l7mp.io/managed-annotations" annotation and
+	// prunes only those, so annotations installed on the service by Kubernetes, the cloud
+	// provider or other actors are left intact. Annotations added before the operator started
+	// tracking them are not tracked, remove these manually.
 	//
 	// +optional
 	LoadBalancerServiceAnnotations map[string]string `json:"loadBalancerServiceAnnotations,omitempty"`
+
+	// LoadBalancerServiceLabels is a list of labels that will go into the LoadBalancer services
+	// created automatically by the operator to wrap Gateways.
+	//
+	// Labels managed by the operator (e.g., the owned-by and related-gateway labels) always take
+	// precedence, a user-defined label with the same key will be ignored. Removing a label from
+	// the GatewayConfig removes it from the LoadBalancer services as well: the operator keeps
+	// track of the labels it has added in the "stunner.l7mp.io/managed-labels" annotation and
+	// prunes only those, so labels set on the service by other actors are left intact.
+	//
+	// +optional
+	LoadBalancerServiceLabels map[string]string `json:"loadBalancerServiceLabels,omitempty"`
 
 	// LogLevel specifies the default loglevel for the STUNner daemon.
 	//
@@ -151,8 +164,7 @@ type GatewayConfigSpec struct {
 	// vector when STUNner is deployed as a user-facing STUN server, where a client creates and
 	// removes empty allocations in a fast loop to overload the TURN server. When STUN-mode is
 	// enabled TURN credentials are optional and ignored even if provided, otherwise TURN
-	// credentials are mandatory. Default is false, which disables pure-STUN mode. Not
-	// supported in the free tier.
+	// credentials are mandatory. Default is false, which disables pure-STUN mode.
 	//
 	// +optional
 	STUNMode bool `json:"stunMode,omitempty"`

@@ -31,7 +31,7 @@ import (
 
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
 )
 
 type GatewayClassMutator func(current *gwapiv1.GatewayClass)
@@ -129,28 +129,6 @@ func createOrUpdateStaticService(ctx context.Context, k8sClient client.Client, t
 	Expect(err).Should(Succeed())
 }
 
-type EndpointsMutator func(current *corev1.Endpoints)
-
-func createOrUpdateEndpoints(ctx context.Context, k8sClient client.Client, template *corev1.Endpoints, f EndpointsMutator) {
-	current := &corev1.Endpoints{ObjectMeta: metav1.ObjectMeta{
-		Name:      template.GetName(),
-		Namespace: template.GetNamespace(),
-	}}
-
-	_, err := createOrUpdate(ctx, k8sClient, current, func() error {
-		current.SetLabels(template.GetLabels())
-		current.Subsets = make([]corev1.EndpointSubset, len(template.Subsets))
-		for i := range template.Subsets {
-			template.Subsets[i].DeepCopyInto(&current.Subsets[i])
-		}
-		if f != nil {
-			f(current)
-		}
-		return nil
-	})
-	Expect(err).Should(Succeed())
-}
-
 type EndpointSliceMutator func(current *discoveryv1.EndpointSlice)
 
 func createOrUpdateEndpointSlice(ctx context.Context, k8sClient client.Client, template *discoveryv1.EndpointSlice, f EndpointSliceMutator) {
@@ -221,6 +199,63 @@ func createOrUpdateUDPRoute(ctx context.Context, k8sClient client.Client, templa
 	Expect(err).Should(Succeed())
 }
 
+type TCPRouteMutator func(current *stnrgwv1.TCPRoute)
+
+func createOrUpdateTCPRoute(ctx context.Context, k8sClient client.Client, template *stnrgwv1.TCPRoute, f TCPRouteMutator) {
+	current := &stnrgwv1.TCPRoute{ObjectMeta: metav1.ObjectMeta{
+		Name:      template.GetName(),
+		Namespace: template.GetNamespace(),
+	}}
+
+	_, err := createOrUpdate(ctx, k8sClient, current, func() error {
+		current.SetLabels(template.GetLabels())
+		template.Spec.DeepCopyInto(&current.Spec)
+		if f != nil {
+			f(current)
+		}
+		return nil
+	})
+	Expect(err).Should(Succeed())
+}
+
+type TURNRouteMutator func(current *stnrgwv1.TURNRoute)
+
+func createOrUpdateTURNRoute(ctx context.Context, k8sClient client.Client, template *stnrgwv1.TURNRoute, f TURNRouteMutator) {
+	current := &stnrgwv1.TURNRoute{ObjectMeta: metav1.ObjectMeta{
+		Name:      template.GetName(),
+		Namespace: template.GetNamespace(),
+	}}
+
+	_, err := createOrUpdate(ctx, k8sClient, current, func() error {
+		current.SetLabels(template.GetLabels())
+		template.Spec.DeepCopyInto(&current.Spec)
+		if f != nil {
+			f(current)
+		}
+		return nil
+	})
+	Expect(err).Should(Succeed())
+}
+
+type TCPRouteV1Mutator func(current *gwapiv1.TCPRoute)
+
+func createOrUpdateTCPRouteV1(ctx context.Context, k8sClient client.Client, template *gwapiv1.TCPRoute, f TCPRouteV1Mutator) {
+	current := &gwapiv1.TCPRoute{ObjectMeta: metav1.ObjectMeta{
+		Name:      template.GetName(),
+		Namespace: template.GetNamespace(),
+	}}
+
+	_, err := createOrUpdate(ctx, k8sClient, current, func() error {
+		current.SetLabels(template.GetLabels())
+		template.Spec.DeepCopyInto(&current.Spec)
+		if f != nil {
+			f(current)
+		}
+		return nil
+	})
+	Expect(err).Should(Succeed())
+}
+
 type NodeMutator func(current *corev1.Node)
 
 func statusUpdateNode(ctx context.Context, k8sClient client.Client, name string, f NodeMutator) {
@@ -237,6 +272,25 @@ func statusUpdateNode(ctx context.Context, k8sClient client.Client, name string,
 
 	err = k8sClient.Status().Update(ctx, current)
 	Expect(err).Should(Succeed())
+}
+
+// setLBServiceIngressStatus simulates a load-balancer controller writing an ingress address into a
+// LoadBalancer service status (envTest ships no LB controller). A non-empty ip sets a single ingress
+// IP; an empty ip clears the ingress list, restoring the NodePort fallback. The status update is
+// retried to ride out concurrent reconciles.
+func setLBServiceIngressStatus(ctx context.Context, k8sClient client.Client, key client.ObjectKey, ip string) {
+	Eventually(func() error {
+		svc := &corev1.Service{}
+		if err := k8sClient.Get(ctx, key, svc); err != nil {
+			return err
+		}
+		if ip == "" {
+			svc.Status.LoadBalancer.Ingress = nil
+		} else {
+			svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: ip}}
+		}
+		return k8sClient.Status().Update(ctx, svc)
+	}, "10s", "250ms").Should(Succeed())
 }
 
 // also updates status

@@ -1,7 +1,6 @@
 package renderer
 
 import (
-	"fmt"
 	"net"
 	"net/url"
 
@@ -13,22 +12,22 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
-	stnrconfv1 "github.com/l7mp/stunner/pkg/apis/v1"
+	stnrapiv2 "github.com/l7mp/stunner/v2/pkg/apis/v2"
 
-	"github.com/l7mp/stunner-gateway-operator/internal/config"
-	"github.com/l7mp/stunner-gateway-operator/internal/store"
-	opdefault "github.com/l7mp/stunner-gateway-operator/pkg/config"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/config"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
+	opdefault "github.com/l7mp/stunner-gateway-operator/v2/pkg/config"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
 )
 
 var _ resourceGenerator = &dataplaneGenerator{}
 
-// The dataplane generator creates a new deployment for a managed Gateway. The later the
+// The dataplane generator renders the dataplane Deployment of a managed Gateway. The later the
 // label/annotation in the below orders the higher prio on conflict.
 //
 // Deployment-level labels:
-//   - copy of labels from the related Gateway
+//   - copy of labels from the related Gateway, minus the keys in config.LabelFilter
 //   - stunner.l7mp.io/owned-by=stunner
 //   - stunner.l7mp.io/related-gateway-name=<gateway-name>
 //   - stunner.l7mp.io/related-gateway-namespace=<gateway-namespace>
@@ -36,8 +35,9 @@ var _ resourceGenerator = &dataplaneGenerator{}
 // (Name and namespace are different labels as '/' is not allowed in label values.)
 //
 // Deployment-level annotations:
-//   - copy of annotations from the related gateway
 //   - stunner.l7mp.io/related-gateway-name=<gateway-namespace/gateway-name>
+//
+// Gateway annotations are not copied to the Deployment: pod annotations come from the Dataplane.
 //
 // Pod-level labels:
 //   - app=stunner
@@ -91,12 +91,11 @@ func (r *dataplaneGenerator) generate(c *RenderContext) (client.Object, error) {
 		},
 	}
 
-	// copy deployment-level annotations and labels: overwrite whatever is set on the Gateway on conflict
-	labs := store.MergeMetadata(gw.GetLabels(), deployment.GetLabels())
+	// copy deployment-level labels: overwrite whatever is set on the Gateway on conflict
+	gwLabels := store.FilterLabels(gw.GetLabels(), config.LabelFilter,
+		c.log.WithValues("gateway", store.GetObjectKey(gw)))
+	labs := store.MergeMetadata(gwLabels, deployment.GetLabels())
 	deployment.SetLabels(labs)
-
-	annotations := store.MergeMetadata(gw.GetAnnotations(), deployment.GetAnnotations())
-	deployment.SetAnnotations(annotations)
 
 	deployment.Spec.Template.Spec, err = generateDataplanePodSpec(c, dataplane)
 	if err != nil {
@@ -115,7 +114,7 @@ func (r *dataplaneGenerator) generate(c *RenderContext) (client.Object, error) {
 		return nil, NewCriticalError(RenderingError)
 	}
 
-	c.log.V(2).Info("Fnished creating dataplane",
+	c.log.V(2).Info("Finished creating dataplane",
 		"gateway-class", store.GetObjectKey(c.gc),
 		"gateway-config", store.GetObjectKey(c.gwConf),
 		"gateway", store.GetObjectKey(gw),
@@ -130,22 +129,15 @@ func generateDataplanePodSpec(c *RenderContext, dataplane *stnrgwv1.Dataplane) (
 	gw := c.gws.GetFirst()
 	podAddrFieldSelector := corev1.ObjectFieldSelector{FieldPath: "status.podIP"}
 	podAddrEnvVarSource := corev1.EnvVarSource{FieldRef: &podAddrFieldSelector}
+	// status.podIPs is a comma-separated list of the pod's IPs (both families on a dual-stack
+	// pod); stunnerd normalizes it into per-family relay addresses.
+	podAddrsFieldSelector := corev1.ObjectFieldSelector{FieldPath: "status.podIPs"}
+	podAddrsEnvVarSource := corev1.EnvVarSource{FieldRef: &podAddrsFieldSelector}
 	nodeNameFieldSelector := corev1.ObjectFieldSelector{FieldPath: "spec.nodeName"}
 	nodeNameEnvVarSource := corev1.EnvVarSource{FieldRef: &nodeNameFieldSelector}
 	livenessProbe, readinessProbe := getHealthCheckParameters(c)
 
-	// CDS server address
-	port := "13478"
-	if addr, err := net.ResolveTCPAddr("tcp", config.ConfigDiscoveryAddress); err == nil {
-		port = fmt.Sprintf("%d", addr.Port)
-	}
-	cdsAddr := url.URL{
-		Scheme: "http",
-		Host:   config.ConfigDiscoveryAddress,
-	}
-	if cdsAddr.Port() == "" {
-		cdsAddr.Host = fmt.Sprintf("%s:%s", config.ConfigDiscoveryAddress, port)
-	}
+	cdsAddr := cdsServerURI(config.ConfigDiscoveryAddress)
 
 	podSpec := corev1.PodSpec{
 		Containers: []corev1.Container{{
@@ -153,32 +145,36 @@ func generateDataplanePodSpec(c *RenderContext, dataplane *stnrgwv1.Dataplane) (
 			Image:   config.StunnerdImage,
 			Command: []string{"stunnerd"},
 			// Enable config-discovery
-			Args: []string{"-w", "--udp-thread-num=16"},
-			// Disable config-discovery
-			// Args:    []string{"-w", "-c", "/etc/stunnerd/stunnerd.conf", "--udp-thread-num=16"},
+			Args: []string{"-w"},
 			Env: []corev1.EnvVar{{
 				Name:      "STUNNER_ADDR", // default transport relay address
 				ValueFrom: &podAddrEnvVarSource,
 			}, {
-				Name:  stnrconfv1.DefaultEnvVarName, // gateway name for creating the stunnerd id
+				// the node address the CDS server expands, when the node has none: the pod address
+				Name:  stnrapiv2.DefaultEnvVarNodeAddr,
+				Value: "$(STUNNER_ADDR)",
+			}, {
+				Name:      stnrapiv2.DefaultEnvVarAddrs, // pod IPs (both families) for relay addresses
+				ValueFrom: &podAddrsEnvVarSource,
+			}, {
+				Name:  stnrapiv2.DefaultEnvVarName, // gateway name for creating the stunnerd id
 				Value: gw.GetName(),
 			}, {
-				Name:  stnrconfv1.DefaultEnvVarNamespace, // gateway namespace for creating the stunnerd id
+				Name:  stnrapiv2.DefaultEnvVarNamespace, // gateway namespace for creating the stunnerd id
 				Value: gw.GetNamespace(),
 			}, {
-				Name:      stnrconfv1.DefaultEnvVarNodeName, // nodename
+				Name:      stnrapiv2.DefaultEnvVarNodeName, // nodename
 				ValueFrom: &nodeNameEnvVarSource,
 			}, {
-				Name:  stnrconfv1.DefaultEnvVarConfigOrigin, // CDS server address
-				Value: cdsAddr.String(),
+				Name:  stnrapiv2.DefaultEnvVarConfigOrigin, // CDS server address
+				Value: cdsAddr,
 			}},
 			Resources: corev1.ResourceRequirements{
 				Limits:   config.ResourceLimit,
 				Requests: config.ResourceRequest,
 			},
-			LivenessProbe:   livenessProbe,
-			ReadinessProbe:  readinessProbe,
-			ImagePullPolicy: corev1.PullAlways,
+			LivenessProbe:  livenessProbe,
+			ReadinessProbe: readinessProbe,
 		}},
 		TerminationGracePeriodSeconds: &config.TerminationGrace,
 		HostNetwork:                   false,
@@ -220,6 +216,9 @@ func generateDataplanePodSpec(c *RenderContext, dataplane *stnrgwv1.Dataplane) (
 			}
 			c.Env = append(c.Env, dataplane.Spec.Env...)
 		}
+		if len(dataplane.Spec.EnvFrom) != 0 {
+			c.EnvFrom = append([]corev1.EnvFromSource(nil), dataplane.Spec.EnvFrom...)
+		}
 		if dataplane.Spec.Resources != nil {
 			dataplane.Spec.Resources.DeepCopyInto(&c.Resources)
 		}
@@ -230,7 +229,7 @@ func generateDataplanePodSpec(c *RenderContext, dataplane *stnrgwv1.Dataplane) (
 
 		c.Ports = []corev1.ContainerPort{{
 			Name:          opdefault.DefaultMetricsPortName,
-			ContainerPort: int32(stnrconfv1.DefaultMetricsPort),
+			ContainerPort: int32(stnrapiv2.DefaultMetricsPort),
 			Protocol:      corev1.ProtocolTCP,
 		}}
 
@@ -255,6 +254,8 @@ func generateDataplanePodSpec(c *RenderContext, dataplane *stnrgwv1.Dataplane) (
 	if dataplane.Spec.Tolerations != nil {
 		podSpec.Tolerations = dataplane.Spec.Tolerations
 	}
+
+	podSpec.PriorityClassName = dataplane.Spec.PriorityClassName
 
 	// security context
 	if dataplane.Spec.SecurityContext != nil {
@@ -281,6 +282,19 @@ func generateDataplanePodSpec(c *RenderContext, dataplane *stnrgwv1.Dataplane) (
 }
 
 // helpers
+// cdsServerURI builds the HTTP URI of the CDS server from a configured address,
+// defaulting the port when the address does not carry one. net.JoinHostPort
+// brackets IPv6 hosts per RFC 3986, so an IPv6 address yields a dial-able URI
+// such as "http://[2001:db8::1]:13478".
+func cdsServerURI(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		host, port = addr, "13478"
+	}
+	u := url.URL{Scheme: "http", Host: net.JoinHostPort(host, port)}
+	return u.String()
+}
+
 func getDataplane(c *RenderContext) (*stnrgwv1.Dataplane, error) {
 	// default dataplane
 	dataplaneName := opdefault.DefaultDataplaneName

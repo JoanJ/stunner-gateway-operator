@@ -17,11 +17,11 @@ import (
 
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
-	"github.com/l7mp/stunner-gateway-operator/internal/store"
-	"github.com/l7mp/stunner-gateway-operator/internal/testutils"
-	opdefault "github.com/l7mp/stunner-gateway-operator/pkg/config"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/testutils"
+	opdefault "github.com/l7mp/stunner-gateway-operator/v2/pkg/config"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
 )
 
 const defaultExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyType("")
@@ -149,6 +149,56 @@ func TestRenderServiceUtil(t *testing.T) {
 				assert.Equal(t, gwapiv1.IPAddressType, addrs[1].aType, "public addr type 2 ok")
 				assert.Equal(t, "1.2.3.4", addrs[1].addr, "public addr 2 ok")
 				assert.Equal(t, 2, addrs[1].port, "public port 2 ok")
+			},
+		},
+		{
+			name: "dual-stack load-balancer ok",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:  []gwapiv1.Gateway{testutils.TestGw},
+			rs:   []stnrgwv1.UDPRoute{},
+			svcs: []corev1.Service{testutils.TestSvc},
+			prep: func(c *renderTestConfig) {
+				s1 := testutils.TestSvc.DeepCopy()
+				s1.SetOwnerReferences([]metav1.OwnerReference{{
+					APIVersion: gwapiv1.GroupVersion.String(),
+					Kind:       "Gateway",
+					UID:        testutils.TestGw.GetUID(),
+					Name:       testutils.TestGw.GetName(),
+				}})
+				// an IPv4 and an IPv6 ingress serving both ports, plus an ingress serving
+				// neither and one with no per-port status
+				udp := corev1.PortStatus{Port: 1, Protocol: corev1.ProtocolUDP}
+				tcp := corev1.PortStatus{Port: 2, Protocol: corev1.ProtocolTCP}
+				s1.Status = corev1.ServiceStatus{
+					LoadBalancer: corev1.LoadBalancerStatus{
+						Ingress: []corev1.LoadBalancerIngress{
+							{IP: "1.2.3.4", Ports: []corev1.PortStatus{udp, tcp}},
+							{IP: "2001:db8::1", Ports: []corev1.PortStatus{udp, tcp}},
+							{IP: "5.6.7.8", Ports: []corev1.PortStatus{tcp, udp}},
+							{IP: "2001:db8::2"},
+						},
+					}}
+				c.svcs = []corev1.Service{*s1}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+
+				gws := r.getGateways4Class(c)
+				assert.Len(t, gws, 1, "gateways for class")
+				gw := gws[0]
+
+				addrs, err := r.getPublicAddr(gw)
+				assert.NoError(t, err, "owner ref found")
+				assert.Len(t, addrs, 2, "public addr-port len")
+				assert.Equal(t, "1.2.3.4", addrs[0].addr, "public addr 1 ok")
+				assert.Equal(t, []string{"1.2.3.4", "2001:db8::1", "2001:db8::2"}, addrs[0].addrs,
+					"public addrs 1 ok")
+				assert.Equal(t, "1.2.3.4", addrs[1].addr, "public addr 2 ok")
+				assert.Equal(t, []string{"1.2.3.4", "2001:db8::1", "2001:db8::2"}, addrs[1].addrs,
+					"public addrs 2 ok")
 			},
 		},
 		{
@@ -520,68 +570,6 @@ func TestRenderServiceUtil(t *testing.T) {
 					"ext traffic policy default")
 				assert.Equal(t, corev1.ServiceAffinityClientIP, spec.SessionAffinity,
 					"session affinity")
-
-				sp := spec.Ports
-				assert.Len(t, sp, 1, "service-port len")
-				assert.Equal(t, string(gw.Spec.Listeners[0].Name), string(sp[0].Name), "sp name")
-				assert.Equal(t, string(gw.Spec.Listeners[0].Protocol), string(sp[0].Protocol), "sp proto")
-				assert.Equal(t, string(gw.Spec.Listeners[0].Port), string(sp[0].Port), "sp port")
-			},
-		},
-		{
-			name: "lb service - single listener",
-			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
-			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
-			gws:  []gwapiv1.Gateway{testutils.TestGw},
-			rs:   []stnrgwv1.UDPRoute{},
-			svcs: []corev1.Service{testutils.TestSvc},
-			prep: func(c *renderTestConfig) {
-				w := testutils.TestGw.DeepCopy()
-				w.Spec.Listeners = []gwapiv1.Listener{{
-					Name:     gwapiv1.SectionName("gateway-1-listener-udp"),
-					Port:     gwapiv1.PortNumber(1),
-					Protocol: gwapiv1.ProtocolType("UDP"),
-				}}
-				c.gws = []gwapiv1.Gateway{*w}
-			},
-			tester: func(t *testing.T, r *renderer) {
-				gc, err := r.getGatewayClass()
-				assert.NoError(t, err, "gw-class found")
-				c := &RenderContext{gc: gc, log: log}
-				c.gwConf, err = r.getGatewayConfig4Class(c)
-				assert.NoError(t, err, "gw-conf found")
-
-				gws := r.getGateways4Class(c)
-				assert.Len(t, gws, 1, "gateways for class")
-				gw := gws[0]
-
-				s, tp := r.createLbService4Gateway(c, gw)
-				assert.NotNil(t, s, "svc create")
-				assert.Nil(t, tp, "targetports")
-				assert.Equal(t, c.gwConf.GetNamespace(), s.GetNamespace(), "namespace ok")
-
-				ls := s.GetLabels()
-				assert.Len(t, ls, 3, "labels len")
-				lab, found := ls[opdefault.OwnedByLabelKey]
-				assert.True(t, found, "label found")
-				assert.Equal(t, opdefault.OwnedByLabelValue, lab, "label ok")
-				lab, found = ls[opdefault.RelatedGatewayKey]
-				assert.True(t, found, "label found")
-				assert.Equal(t, gw.GetName(), lab, "label ok")
-				lab, found = ls[opdefault.RelatedGatewayNamespace]
-				assert.True(t, found, "label found")
-				assert.Equal(t, gw.GetNamespace(), lab, "label ok")
-
-				as := s.GetAnnotations()
-				assert.Len(t, as, 1, "annotations len")
-				gwa, found := as[opdefault.RelatedGatewayKey]
-				assert.True(t, found, "annotation found")
-				assert.Equal(t, store.GetObjectKey(gw), gwa, "annotation ok")
-
-				spec := s.Spec
-				assert.Equal(t, corev1.ServiceTypeLoadBalancer, spec.Type, "lb type")
-				assert.Equal(t, defaultExternalTrafficPolicy, spec.ExternalTrafficPolicy,
-					"ext traffic policy default")
 
 				sp := spec.Ports
 				assert.Len(t, sp, 1, "service-port len")
@@ -1048,7 +1036,7 @@ func TestRenderServiceUtil(t *testing.T) {
 				assert.Equal(t, gw.GetNamespace(), lab, "label ok")
 
 				as := s.GetAnnotations()
-				assert.Len(t, as, 3, "annotations len")
+				assert.Len(t, as, 4, "annotations len")
 
 				a, found := as[opdefault.RelatedGatewayKey]
 				assert.True(t, found, "annotation 1 found")
@@ -1072,6 +1060,377 @@ func TestRenderServiceUtil(t *testing.T) {
 				assert.Equal(t, string(gw.Spec.Listeners[0].Name), string(sp[0].Name), "sp 1 - name")
 				assert.Equal(t, "UDP", string(sp[0].Protocol), "sp 1 - proto")
 				assert.Equal(t, string(gw.Spec.Listeners[0].Port), string(sp[0].Port), "sp 1 - port")
+			},
+		},
+		{
+			name: "lb service - lb labels",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:  []gwapiv1.Gateway{testutils.TestGw},
+			rs:   []stnrgwv1.UDPRoute{},
+			svcs: []corev1.Service{testutils.TestSvc},
+			prep: func(c *renderTestConfig) {
+				w := testutils.TestGwConfig.DeepCopy()
+				w.Spec.LoadBalancerServiceLabels = map[string]string{
+					"test":  "testval",
+					"dummy": "dummyval",
+					// mandatory labels must win
+					opdefault.OwnedByLabelKey: "someone-else",
+					// invalid labels are ignored
+					"invalid key":   "val",
+					"invalid-value": "has spaces",
+				}
+				c.cfs = []stnrgwv1.GatewayConfig{*w}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				gws := r.getGateways4Class(c)
+				assert.Len(t, gws, 1, "gateways for class")
+				gw := gws[0]
+
+				s, _ := r.createLbService4Gateway(c, gw)
+				assert.NotNil(t, s, "svc create")
+
+				ls := s.GetLabels()
+				assert.Len(t, ls, 5, "labels len")
+				assert.Equal(t, opdefault.OwnedByLabelValue, ls[opdefault.OwnedByLabelKey],
+					"mandatory label wins")
+				assert.Equal(t, gw.GetName(), ls[opdefault.RelatedGatewayKey], "label ok")
+				assert.Equal(t, gw.GetNamespace(), ls[opdefault.RelatedGatewayNamespace], "label ok")
+				assert.Equal(t, "testval", ls["test"], "user label 1 ok")
+				assert.Equal(t, "dummyval", ls["dummy"], "user label 2 ok")
+				assert.NotContains(t, ls, "invalid key", "invalid key ignored")
+				assert.NotContains(t, ls, "invalid-value", "invalid value ignored")
+
+				as := s.GetAnnotations()
+				a, found := as[opdefault.ManagedLabelsAnnotationKey]
+				assert.True(t, found, "managed-labels annotation found")
+				assert.Equal(t, "dummy,test", a, "managed-labels annotation ok")
+
+				// selector is unaffected
+				assert.NotContains(t, s.Spec.Selector, "test", "selector")
+			},
+		},
+		{
+			name: "lb service - lb labels pruned on update",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:  []gwapiv1.Gateway{testutils.TestGw},
+			rs:   []stnrgwv1.UDPRoute{},
+			svcs: []corev1.Service{testutils.TestSvc},
+			prep: func(c *renderTestConfig) {
+				w := testutils.TestGwConfig.DeepCopy()
+				w.Spec.LoadBalancerServiceLabels = map[string]string{"keep": "newval"}
+				c.cfs = []stnrgwv1.GatewayConfig{*w}
+
+				// existing LB service from a previous reconcile
+				s := testutils.TestSvc.DeepCopy()
+				s.SetName(testutils.TestGw.GetName())
+				s.SetLabels(map[string]string{
+					opdefault.OwnedByLabelKey:         opdefault.OwnedByLabelValue,
+					opdefault.RelatedGatewayNamespace: testutils.TestGw.GetNamespace(),
+					opdefault.RelatedGatewayKey:       testutils.TestGw.GetName(),
+					"keep":                            "oldval",
+					"stale":                           "val",
+					"external":                        "val",
+				})
+				s.SetAnnotations(map[string]string{
+					opdefault.RelatedGatewayKey:          store.GetObjectKey(&testutils.TestGw),
+					opdefault.ManagedLabelsAnnotationKey: "keep,stale",
+				})
+				c.svcs = []corev1.Service{*s}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				gws := r.getGateways4Class(c)
+				assert.Len(t, gws, 1, "gateways for class")
+				gw := gws[0]
+
+				s, _ := r.createLbService4Gateway(c, gw)
+				assert.NotNil(t, s, "svc update")
+
+				ls := s.GetLabels()
+				assert.Len(t, ls, 5, "labels len")
+				assert.Equal(t, "newval", ls["keep"], "managed label updated")
+				assert.NotContains(t, ls, "stale", "removed managed label pruned")
+				assert.Equal(t, "val", ls["external"], "external label preserved")
+
+				assert.Equal(t, "keep", s.GetAnnotations()[opdefault.ManagedLabelsAnnotationKey],
+					"managed-labels annotation updated")
+			},
+		},
+		{
+			name: "lb service - all lb labels removed",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:  []gwapiv1.Gateway{testutils.TestGw},
+			rs:   []stnrgwv1.UDPRoute{},
+			svcs: []corev1.Service{testutils.TestSvc},
+			prep: func(c *renderTestConfig) {
+				s := testutils.TestSvc.DeepCopy()
+				s.SetName(testutils.TestGw.GetName())
+				s.SetLabels(map[string]string{"stale": "val", "external": "val"})
+				s.SetAnnotations(map[string]string{
+					opdefault.RelatedGatewayKey:          store.GetObjectKey(&testutils.TestGw),
+					opdefault.ManagedLabelsAnnotationKey: "stale",
+				})
+				c.svcs = []corev1.Service{*s}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				gws := r.getGateways4Class(c)
+				assert.Len(t, gws, 1, "gateways for class")
+				gw := gws[0]
+
+				s, _ := r.createLbService4Gateway(c, gw)
+				assert.NotNil(t, s, "svc update")
+
+				ls := s.GetLabels()
+				assert.NotContains(t, ls, "stale", "removed managed label pruned")
+				assert.Equal(t, "val", ls["external"], "external label preserved")
+
+				a, found := s.GetAnnotations()[opdefault.ManagedLabelsAnnotationKey]
+				assert.True(t, found, "managed-labels annotation kept for the updater")
+				assert.Equal(t, "", a, "managed-labels annotation empty")
+			},
+		},
+		{
+			name: "lb service - empty managed-labels annotation dropped",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:  []gwapiv1.Gateway{testutils.TestGw},
+			rs:   []stnrgwv1.UDPRoute{},
+			svcs: []corev1.Service{testutils.TestSvc},
+			prep: func(c *renderTestConfig) {
+				// the reconcile after all labels were removed: the annotation is empty
+				s := testutils.TestSvc.DeepCopy()
+				s.SetName(testutils.TestGw.GetName())
+				s.SetLabels(map[string]string{"external": "val"})
+				s.SetAnnotations(map[string]string{
+					opdefault.RelatedGatewayKey:          store.GetObjectKey(&testutils.TestGw),
+					opdefault.ManagedLabelsAnnotationKey: "",
+				})
+				c.svcs = []corev1.Service{*s}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				gws := r.getGateways4Class(c)
+				assert.Len(t, gws, 1, "gateways for class")
+				gw := gws[0]
+
+				s, _ := r.createLbService4Gateway(c, gw)
+				assert.NotNil(t, s, "svc update")
+
+				assert.Equal(t, "val", s.GetLabels()["external"], "external label preserved")
+				assert.NotContains(t, s.GetAnnotations(), opdefault.ManagedLabelsAnnotationKey,
+					"empty managed-labels annotation dropped")
+			},
+		},
+		{
+			name: "lb service - invalid lb annotations ignored",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:  []gwapiv1.Gateway{testutils.TestGw},
+			rs:   []stnrgwv1.UDPRoute{},
+			svcs: []corev1.Service{testutils.TestSvc},
+			prep: func(c *renderTestConfig) {
+				w := testutils.TestGwConfig.DeepCopy()
+				w.Spec.LoadBalancerServiceAnnotations = map[string]string{
+					"valid": "val",
+					// case does not matter for annotation keys
+					"Example.COM/Key": "val",
+					// invalid annotations are ignored
+					"invalid key": "val",
+					"a/b/c":       "val",
+					// STUNner-specific annotations are validated too
+					opdefault.ServiceTypeAnnotationKey: "NodePort",
+				}
+				c.cfs = []stnrgwv1.GatewayConfig{*w}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				gws := r.getGateways4Class(c)
+				assert.Len(t, gws, 1, "gateways for class")
+				gw := gws[0]
+
+				s, _ := r.createLbService4Gateway(c, gw)
+				assert.NotNil(t, s, "svc create")
+
+				as := s.GetAnnotations()
+				assert.Len(t, as, 5, "annotations len")
+				assert.Equal(t, "val", as["valid"], "valid annotation ok")
+				assert.Equal(t, "val", as["Example.COM/Key"], "mixed-case annotation ok")
+				assert.NotContains(t, as, "invalid key", "invalid key ignored")
+				assert.NotContains(t, as, "a/b/c", "invalid prefix ignored")
+				assert.Equal(t, "NodePort", as[opdefault.ServiceTypeAnnotationKey], "stunner annotation ok")
+				assert.Equal(t, "Example.COM/Key,valid", as[opdefault.ManagedAnnotationsAnnotationKey],
+					"invalid annotations not tracked")
+				assert.Equal(t, corev1.ServiceTypeNodePort, s.Spec.Type, "service type")
+			},
+		},
+		{
+			name: "lb service - lb annotations pruned on update",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:  []gwapiv1.Gateway{testutils.TestGw},
+			rs:   []stnrgwv1.UDPRoute{},
+			svcs: []corev1.Service{testutils.TestSvc},
+			prep: func(c *renderTestConfig) {
+				w := testutils.TestGwConfig.DeepCopy()
+				w.Spec.LoadBalancerServiceAnnotations = map[string]string{
+					"keep": "newval",
+					// STUNner-specific annotations are not tracked
+					opdefault.ServiceTypeAnnotationKey: "NodePort",
+				}
+				c.cfs = []stnrgwv1.GatewayConfig{*w}
+
+				gw := testutils.TestGw.DeepCopy()
+				gw.SetAnnotations(map[string]string{"from-gw": "val"})
+				c.gws = []gwapiv1.Gateway{*gw}
+
+				// existing LB service from a previous reconcile
+				s := testutils.TestSvc.DeepCopy()
+				s.SetName(testutils.TestGw.GetName())
+				s.SetAnnotations(map[string]string{
+					opdefault.RelatedGatewayKey:               store.GetObjectKey(&testutils.TestGw),
+					opdefault.ManagedAnnotationsAnnotationKey: "keep,stale,stale-gw",
+					"keep":     "oldval",
+					"stale":    "val",
+					"stale-gw": "val",
+					// e.g., set by the cloud provider
+					"external": "val",
+				})
+				c.svcs = []corev1.Service{*s}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				gws := r.getGateways4Class(c)
+				assert.Len(t, gws, 1, "gateways for class")
+				gw := gws[0]
+
+				s, _ := r.createLbService4Gateway(c, gw)
+				assert.NotNil(t, s, "svc update")
+
+				as := s.GetAnnotations()
+				assert.Len(t, as, 6, "annotations len")
+				assert.Equal(t, "newval", as["keep"], "managed annotation updated")
+				assert.Equal(t, "val", as["from-gw"], "gw annotation added")
+				assert.NotContains(t, as, "stale", "removed gw-config annotation pruned")
+				assert.NotContains(t, as, "stale-gw", "removed gw annotation pruned")
+				assert.Equal(t, "val", as["external"], "external annotation preserved")
+				assert.Equal(t, "NodePort", as[opdefault.ServiceTypeAnnotationKey],
+					"stunner annotation kept")
+				assert.Equal(t, "from-gw,keep", as[opdefault.ManagedAnnotationsAnnotationKey],
+					"managed-annotations annotation updated")
+				assert.Equal(t, corev1.ServiceTypeNodePort, s.Spec.Type, "service type")
+			},
+		},
+		{
+			name: "lb service - all lb annotations removed",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:  []gwapiv1.Gateway{testutils.TestGw},
+			rs:   []stnrgwv1.UDPRoute{},
+			svcs: []corev1.Service{testutils.TestSvc},
+			prep: func(c *renderTestConfig) {
+				s := testutils.TestSvc.DeepCopy()
+				s.SetName(testutils.TestGw.GetName())
+				s.SetAnnotations(map[string]string{
+					opdefault.RelatedGatewayKey:               store.GetObjectKey(&testutils.TestGw),
+					opdefault.ManagedAnnotationsAnnotationKey: "stale",
+					"stale":    "val",
+					"external": "val",
+				})
+				c.svcs = []corev1.Service{*s}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				gws := r.getGateways4Class(c)
+				assert.Len(t, gws, 1, "gateways for class")
+				gw := gws[0]
+
+				s, _ := r.createLbService4Gateway(c, gw)
+				assert.NotNil(t, s, "svc update")
+
+				as := s.GetAnnotations()
+				assert.NotContains(t, as, "stale", "removed managed annotation pruned")
+				assert.Equal(t, "val", as["external"], "external annotation preserved")
+
+				a, found := as[opdefault.ManagedAnnotationsAnnotationKey]
+				assert.True(t, found, "managed-annotations annotation kept for the updater")
+				assert.Equal(t, "", a, "managed-annotations annotation empty")
+			},
+		},
+		{
+			name: "lb service - untracked lb annotations not pruned",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:  []gwapiv1.Gateway{testutils.TestGw},
+			rs:   []stnrgwv1.UDPRoute{},
+			svcs: []corev1.Service{testutils.TestSvc},
+			prep: func(c *renderTestConfig) {
+				// a Service created before the operator started tracking annotations
+				s := testutils.TestSvc.DeepCopy()
+				s.SetName(testutils.TestGw.GetName())
+				s.SetAnnotations(map[string]string{
+					opdefault.RelatedGatewayKey: store.GetObjectKey(&testutils.TestGw),
+					"legacy":                    "val",
+				})
+				c.svcs = []corev1.Service{*s}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				gws := r.getGateways4Class(c)
+				assert.Len(t, gws, 1, "gateways for class")
+				gw := gws[0]
+
+				s, _ := r.createLbService4Gateway(c, gw)
+				assert.NotNil(t, s, "svc update")
+
+				as := s.GetAnnotations()
+				assert.Equal(t, "val", as["legacy"], "untracked annotation preserved")
+				assert.NotContains(t, as, opdefault.ManagedAnnotationsAnnotationKey,
+					"nothing to track")
 			},
 		},
 		{
@@ -1111,7 +1470,7 @@ func TestRenderServiceUtil(t *testing.T) {
 				assert.Equal(t, opdefault.OwnedByLabelValue, lab, "label ok")
 
 				as := s.GetAnnotations()
-				assert.Len(t, as, 3, "annotations len")
+				assert.Len(t, as, 4, "annotations len")
 
 				a, found := as[opdefault.RelatedGatewayKey]
 				assert.True(t, found, "annotation 1 found")
@@ -1216,7 +1575,7 @@ func TestRenderServiceUtil(t *testing.T) {
 				assert.Equal(t, opdefault.OwnedByLabelValue, lab, "label ok")
 
 				as := s.GetAnnotations()
-				assert.Len(t, as, 3, "annotations len")
+				assert.Len(t, as, 4, "annotations len")
 
 				a, found := as[opdefault.RelatedGatewayKey]
 				assert.True(t, found, "annotation 1 found")
@@ -1282,7 +1641,7 @@ func TestRenderServiceUtil(t *testing.T) {
 				assert.Equal(t, opdefault.OwnedByLabelValue, lab, "label ok")
 
 				as := s.GetAnnotations()
-				assert.Len(t, as, 3, "annotations len")
+				assert.Len(t, as, 4, "annotations len")
 
 				a, found := as[opdefault.RelatedGatewayKey]
 				assert.True(t, found, "annotation 1 found")
@@ -1345,7 +1704,7 @@ func TestRenderServiceUtil(t *testing.T) {
 				assert.Equal(t, opdefault.OwnedByLabelValue, lab, "label ok")
 
 				as := s.GetAnnotations()
-				assert.Len(t, as, 3, "annotations len")
+				assert.Len(t, as, 4, "annotations len")
 
 				a, found := as[opdefault.RelatedGatewayKey]
 				assert.True(t, found, "annotation 1 found")
@@ -1409,7 +1768,7 @@ func TestRenderServiceUtil(t *testing.T) {
 				assert.Equal(t, c.gwConf.GetNamespace(), s.GetNamespace(), "namespace ok")
 
 				as := s.GetAnnotations()
-				assert.Len(t, as, 4, "annotations len")
+				assert.Len(t, as, 5, "annotations len")
 
 				a, found := as[opdefault.RelatedGatewayKey]
 				assert.True(t, found, "annotation 1 found")
@@ -1426,6 +1785,10 @@ func TestRenderServiceUtil(t *testing.T) {
 				a, found = as["extra"]
 				assert.True(t, found, "annotation 4 found")
 				assert.Equal(t, "extraval", a, "annotation 4 ok")
+
+				a, found = as[opdefault.ManagedAnnotationsAnnotationKey]
+				assert.True(t, found, "managed-annotations annotation found")
+				assert.Equal(t, "dummy,extra,test", a, "gw-config and gw annotations tracked")
 
 				spec := s.Spec
 				assert.Equal(t, corev1.ServiceTypeLoadBalancer, spec.Type, "lb type")
@@ -1475,7 +1838,7 @@ func TestRenderServiceUtil(t *testing.T) {
 				assert.Equal(t, c.gwConf.GetNamespace(), s.GetNamespace(), "namespace ok")
 
 				as := s.GetAnnotations()
-				assert.Len(t, as, 3, "annotations len")
+				assert.Len(t, as, 4, "annotations len")
 
 				a, found := as[opdefault.RelatedGatewayKey]
 				assert.True(t, found, "annotation 1 found")
@@ -1778,8 +2141,8 @@ func TestRenderServiceUtil(t *testing.T) {
 			prep: func(c *renderTestConfig) {
 				w := testutils.TestGwConfig.DeepCopy()
 				w.Spec.LoadBalancerServiceAnnotations = make(map[string]string)
-				w.Spec.LoadBalancerServiceAnnotations[opdefault.DisableSessionAffiffinityAnnotationKey] =
-					opdefault.DisableSessionAffiffinityAnnotationValue
+				w.Spec.LoadBalancerServiceAnnotations[opdefault.DisableSessionAffinityAnnotationKey] =
+					opdefault.DisableSessionAffinityAnnotationValue
 				c.cfs = []stnrgwv1.GatewayConfig{*w}
 			},
 			tester: func(t *testing.T, r *renderer) {
@@ -1841,6 +2204,38 @@ func TestRenderServiceUtil(t *testing.T) {
 				assert.Equal(t, c.gwConf.GetNamespace(), s.GetNamespace(), "namespace ok")
 				assert.Equal(t, corev1.ServiceTypeLoadBalancer, s.Spec.Type, "lb type")
 				assert.Equal(t, s.Spec.LoadBalancerIP, "1.1.1.1", "svc loadbalancerip")
+			},
+		},
+		{
+			name: "conflicting listeners share no Service port",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:  []gwapiv1.Gateway{testutils.TestGw},
+			rs:   []stnrgwv1.UDPRoute{},
+			svcs: []corev1.Service{testutils.TestSvc},
+			prep: func(c *renderTestConfig) {
+				gw := testutils.TestGw.DeepCopy()
+				gw.Spec.Listeners = []gwapiv1.Listener{
+					{Name: "udp-1", Port: 3478, Protocol: "TURN-UDP"},
+					{Name: "udp-2", Port: 3478, Protocol: "TURN-UDP"},
+					{Name: "dtls", Port: 3478, Protocol: "TURN-DTLS"},
+				}
+				c.gws = []gwapiv1.Gateway{*gw}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+
+				gws := r.getGateways4Class(c)
+				assert.Len(t, gws, 1, "gateways for class")
+
+				s, _ := r.createLbService4Gateway(c, gws[0])
+				assert.NotNil(t, s, "svc create")
+				assert.Equal(t, []corev1.ServicePort{{Name: "udp-1", Protocol: corev1.ProtocolUDP, Port: 3478}},
+					s.Spec.Ports, "the first listener gets the port")
 			},
 		},
 		{
@@ -2030,63 +2425,6 @@ func TestRenderServiceUtil(t *testing.T) {
 				assert.Equal(t, corev1.ServiceTypeLoadBalancer, spec.Type, "lb type")
 				assert.Equal(t, defaultExternalTrafficPolicy, spec.ExternalTrafficPolicy,
 					"ext traffic policy default")
-			},
-		},
-		{
-			name: "lb service - JSON formatted nodeport annotation parsing",
-			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
-			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
-			gws:  []gwapiv1.Gateway{testutils.TestGw},
-			rs:   []stnrgwv1.UDPRoute{},
-			svcs: []corev1.Service{testutils.TestSvc},
-			prep: func(c *renderTestConfig) {},
-			tester: func(t *testing.T, r *renderer) {
-				// default parsing
-				a := `{"force-np1":1,"force-np2":2,"force-np3":1000}`
-				nps, err := getServicePortsFromAnn(a)
-				assert.NoError(t, err, "nodeport ann parse 1")
-				assert.Len(t, nps, 3, "nodeport ann parse 1 - len")
-				assert.Equal(t, map[string]int{"force-np1": 1, "force-np2": 2, "force-np3": 1000}, nps,
-					"nodeport ann parse 1 - res")
-
-				// without curlies
-				a = `"force-np1":1,"force-np2":2,"force-np3":1000`
-				nps, err = getServicePortsFromAnn(a)
-				assert.NoError(t, err, "nodeport ann parse 2")
-				assert.Len(t, nps, 3, "nodeport ann parse 2 - len")
-				assert.Equal(t, map[string]int{"force-np1": 1, "force-np2": 2, "force-np3": 1000}, nps,
-					"nodeport ann parse 2 - res")
-
-				// empty list ok 1
-				a = `{}`
-				nps, err = getServicePortsFromAnn(a)
-				assert.NoError(t, err, "nodeport ann parse 4")
-				assert.Len(t, nps, 0, "nodeport ann parse 4 - len")
-				assert.Equal(t, map[string]int{}, nps,
-					"nodeport ann parse 4 - res")
-
-				// empty list ok 2
-				a = ``
-				nps, err = getServicePortsFromAnn(a)
-				assert.NoError(t, err, "nodeport ann parse 5")
-				assert.Len(t, nps, 0, "nodeport ann parse 5 - len")
-				assert.Equal(t, map[string]int{}, nps,
-					"nodeport ann parse 5 - res")
-
-				// wrong format 1
-				a = `["force-np1":1`
-				_, err = getServicePortsFromAnn(a)
-				assert.Error(t, err, "nodeport ann parse err 1")
-
-				// wrong format 2
-				a = `"dummy"`
-				_, err = getServicePortsFromAnn(a)
-				assert.Error(t, err, "nodeport ann parse err 2")
-
-				// wrong format 3
-				a = `{"force-np1":1,"force-np2":2,"force-np3":1000,"c":{"a":1,"b":2}}`
-				_, err = getServicePortsFromAnn(a)
-				assert.Error(t, err, "nodeport ann parse 3")
 			},
 		},
 		{
@@ -2344,7 +2682,7 @@ func TestRenderServiceUtil(t *testing.T) {
 			},
 		},
 		{
-			name: "lb service - service nodeport/targetport retained",
+			name: "lb service - service nodeport retained, targetport follows the listener",
 			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
 			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
 			gws:  []gwapiv1.Gateway{testutils.TestGw},
@@ -2367,7 +2705,7 @@ func TestRenderServiceUtil(t *testing.T) {
 						Protocol:   corev1.ProtocolUDP,
 						Port:       1,
 						NodePort:   30001,
-						TargetPort: intstr.FromInt(1),
+						TargetPort: intstr.FromInt(7001), // defaulted to an old listener port
 					},
 					{
 						Name:       "dummy",
@@ -2403,8 +2741,8 @@ func TestRenderServiceUtil(t *testing.T) {
 				ports := s.Spec.Ports
 				assert.Len(t, ports, 2, "service-port len")
 				assert.Equal(t, "gateway-1-listener-udp", ports[0].Name, "port 1 name")
-				assert.Equal(t, int32(30001), ports[0].NodePort, "port 1 np")        // default
-				assert.Equal(t, intstr.FromInt(1), ports[0].TargetPort, "port 1 tp") // default
+				assert.Equal(t, int32(30001), ports[0].NodePort, "port 1 np") // default
+				assert.Equal(t, intstr.IntOrString{}, ports[0].TargetPort, "port 1 tp")
 				assert.Equal(t, "gateway-1-listener-tcp", ports[1].Name, "port 1 name")
 				assert.Equal(t, int32(0), ports[1].NodePort, "port 2 np")
 				assert.Equal(t, intstr.IntOrString{}, ports[1].TargetPort, "port 2 tp")
@@ -2481,4 +2819,187 @@ func TestRenderServiceUtil(t *testing.T) {
 			},
 		},
 	})
+}
+
+func TestRenderNodePortPublicAddr(t *testing.T) {
+	noExternal := testutils.TestNode.DeepCopy()
+	noExternal.Status.Addresses = noExternal.Status.Addresses[:len(noExternal.Status.Addresses)-1]
+	second := testutils.TestNode.DeepCopy()
+	second.SetName("node-2")
+	noAddress := testutils.TestNode.DeepCopy()
+	noAddress.Status.Addresses = []corev1.NodeAddress{}
+
+	for _, tc := range []struct {
+		name  string
+		nodes []corev1.Node
+		addr  string
+	}{
+		{name: "the first node with a valid address", nodes: []corev1.Node{*noExternal, *second}, addr: "1.2.3.4"},
+		{name: "no node address", nodes: []corev1.Node{*noAddress}},
+	} {
+		renderTester(t, []renderTestConfig{{
+			name:  tc.name,
+			cls:   []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:   []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:   []gwapiv1.Gateway{testutils.TestGw},
+			rs:    []stnrgwv1.UDPRoute{},
+			nodes: tc.nodes,
+			svcs:  []corev1.Service{testutils.TestSvc},
+			prep: func(c *renderTestConfig) {
+				s := testutils.TestSvc.DeepCopy()
+				s.Spec.Type = corev1.ServiceTypeNodePort
+				s.Spec.Ports[0].NodePort = 30001
+				s.Spec.Ports[1].NodePort = 30002
+				s.SetOwnerReferences([]metav1.OwnerReference{{
+					APIVersion: gwapiv1.GroupVersion.String(),
+					Kind:       "Gateway",
+					UID:        testutils.TestGw.GetUID(),
+					Name:       testutils.TestGw.GetName(),
+				}})
+				c.svcs = []corev1.Service{*s}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				gws := r.getGateways4Class(c)
+				assert.Len(t, gws, 1, "gateways for class")
+
+				addrs, err := r.getPublicAddr(gws[0])
+				if tc.addr == "" {
+					assert.True(t, IsNonCriticalError(err, PublicListenerAddressNotFound), "no public address")
+					assert.Empty(t, addrs[0].addr, "no public address")
+					return
+				}
+				assert.NoError(t, err, "public address")
+				assert.Len(t, addrs, 2, "public addr-port len")
+				assert.Equal(t, tc.addr, addrs[0].addr, "the node address")
+				assert.Equal(t, 30001, addrs[0].port, "the node port")
+			},
+		}})
+	}
+}
+
+func TestRenderServiceNodePortAnnotation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		annotation string
+		nodePorts  []int32
+	}{
+		{name: "JSON", annotation: `{"force-np1":101,"force-np2":102}`, nodePorts: []int32{0, 101, 102}},
+		{name: "JSON without curlies", annotation: `"force-np1":101,"force-np2":102`, nodePorts: []int32{0, 101, 102}},
+		{name: "empty object", annotation: `{}`, nodePorts: []int32{0, 0, 0}},
+		{name: "empty string", annotation: ``, nodePorts: []int32{0, 0, 0}},
+		{name: "unterminated list ignored", annotation: `["force-np1":101`, nodePorts: []int32{0, 0, 0}},
+		{name: "string ignored", annotation: `"dummy"`, nodePorts: []int32{0, 0, 0}},
+		{name: "nested object ignored", annotation: `{"force-np1":101,"c":{"a":1}}`, nodePorts: []int32{0, 0, 0}},
+	} {
+		renderTester(t, []renderTestConfig{{
+			name: "nodeport annotation: " + tc.name,
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:  []gwapiv1.Gateway{testutils.TestGw},
+			rs:   []stnrgwv1.UDPRoute{},
+			svcs: []corev1.Service{testutils.TestSvc},
+			prep: func(c *renderTestConfig) {
+				gw := testutils.TestGw.DeepCopy()
+				gw.SetAnnotations(map[string]string{opdefault.NodePortAnnotationKey: tc.annotation})
+				gw.Spec.Listeners = []gwapiv1.Listener{
+					{Name: "random-np", Port: 1, Protocol: "UDP"},
+					{Name: "force-np1", Port: 2, Protocol: "UDP"},
+					{Name: "force-np2", Port: 3, Protocol: "UDP"},
+				}
+				c.gws = []gwapiv1.Gateway{*gw}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class found")
+				c := &RenderContext{gc: gc, log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+				gws := r.getGateways4Class(c)
+				assert.Len(t, gws, 1, "gateways for class")
+
+				s, _ := r.createLbService4Gateway(c, gws[0])
+				assert.NotNil(t, s, "svc create")
+				nps := []int32{}
+				for _, p := range s.Spec.Ports {
+					nps = append(nps, p.NodePort)
+				}
+				assert.Equal(t, tc.nodePorts, nps, "node ports")
+			},
+		}})
+	}
+}
+
+func TestRenderServiceStunnerAnnotations(t *testing.T) {
+	renderTester(t, []renderTestConfig{{
+		name: "stale STUNner annotations pruned, lookalikes kept",
+		cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+		cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+		gws:  []gwapiv1.Gateway{testutils.TestGw},
+		rs:   []stnrgwv1.UDPRoute{},
+		svcs: []corev1.Service{testutils.TestSvc},
+		prep: func(c *renderTestConfig) {
+			// The Service of the Gateway exists already.
+			s := testutils.TestSvc.DeepCopy()
+			s.SetName(testutils.TestGw.GetName())
+			s.SetNamespace(testutils.TestGw.GetNamespace())
+			s.SetAnnotations(map[string]string{
+				"Stunner.L7mp.io/Service-Type":    "NodePort",
+				"stunner.l7mp.io.example.com/foo": "bar",
+				"stunner.l7mp.io-foo/bar":         "baz",
+				"example.com/foo":                 "qux",
+			})
+			c.svcs = []corev1.Service{*s}
+		},
+		tester: func(t *testing.T, r *renderer) {
+			gc, err := r.getGatewayClass()
+			assert.NoError(t, err, "gw-class found")
+			c := &RenderContext{gc: gc, log: log}
+			c.gwConf, err = r.getGatewayConfig4Class(c)
+			assert.NoError(t, err, "gw-conf found")
+			gws := r.getGateways4Class(c)
+			assert.Len(t, gws, 1, "gateways for class")
+
+			s, _ := r.createLbService4Gateway(c, gws[0])
+			assert.NotNil(t, s, "svc create")
+			as := s.GetAnnotations()
+			assert.NotContains(t, as, "Stunner.L7mp.io/Service-Type",
+				"a STUNner annotation the Gateway no longer has is pruned, whatever the case")
+			assert.Equal(t, "bar", as["stunner.l7mp.io.example.com/foo"], "lookalike domain kept")
+			assert.Equal(t, "baz", as["stunner.l7mp.io-foo/bar"], "lookalike prefix kept")
+			assert.Equal(t, "qux", as["example.com/foo"], "other annotation kept")
+		},
+	}})
+}
+
+func TestRenderServiceExternalNameType(t *testing.T) {
+	renderTester(t, []renderTestConfig{{
+		name: "an ExternalName service type falls back to the default",
+		cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+		cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+		gws:  []gwapiv1.Gateway{testutils.TestGw},
+		rs:   []stnrgwv1.UDPRoute{},
+		svcs: []corev1.Service{testutils.TestSvc},
+		prep: func(c *renderTestConfig) {
+			gw := testutils.TestGw.DeepCopy()
+			gw.SetAnnotations(map[string]string{opdefault.ServiceTypeAnnotationKey: "ExternalName"})
+			c.gws = []gwapiv1.Gateway{*gw}
+		},
+		tester: func(t *testing.T, r *renderer) {
+			gc, err := r.getGatewayClass()
+			assert.NoError(t, err, "gw-class found")
+			c := &RenderContext{gc: gc, log: log}
+			c.gwConf, err = r.getGatewayConfig4Class(c)
+			assert.NoError(t, err, "gw-conf found")
+
+			gws := r.getGateways4Class(c)
+			assert.Len(t, gws, 1, "gateways for class")
+
+			s, _ := r.createLbService4Gateway(c, gws[0])
+			assert.NotNil(t, s, "svc create")
+			assert.Equal(t, opdefault.DefaultServiceType, s.Spec.Type, "default service type")
+		},
+	}})
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -13,16 +14,17 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
-	stnrconfv1 "github.com/l7mp/stunner/pkg/apis/v1"
+	stnrapiv2 "github.com/l7mp/stunner/v2/pkg/apis/v2"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
-	"github.com/l7mp/stunner-gateway-operator/internal/config"
-	"github.com/l7mp/stunner-gateway-operator/internal/store"
-	opdefault "github.com/l7mp/stunner-gateway-operator/pkg/config"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
+	licensemgr "github.com/l7mp/stunner-gateway-operator/v2/internal/licensemanager"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
+	opdefault "github.com/l7mp/stunner-gateway-operator/v2/pkg/config"
 )
 
 var annotationRegexProtocol *regexp.Regexp = regexp.MustCompile(`^service\.beta\.kubernetes\.io\/.*health.*protocol$`)
@@ -32,6 +34,7 @@ type gwAddrPort struct {
 	aType gwapiv1.AddressType
 	addr  string
 	port  int
+	addrs []string
 }
 
 func (ap gwAddrPort) isEmpty() bool {
@@ -66,7 +69,7 @@ func (r *renderer) getPublicAddr(gw *gwapiv1.Gateway) ([]gwAddrPort, error) {
 		status[i] = "<nil>"
 		ap, err := r.getPublicListenerAddr(svc, gw, &gw.Spec.Listeners[i])
 		if err != nil {
-			r.log.Info("Could not find public adddress for listener",
+			r.log.Info("Could not find public address for listener",
 				"gateway", store.GetObjectKey(gw), "listener", l.Name,
 				"error", err.Error())
 			retErr = NewNonCriticalError(PublicListenerAddressNotFound)
@@ -88,13 +91,13 @@ func (r *renderer) getPublicSvc(gw *gwapiv1.Gateway) (*corev1.Service, error) {
 	for _, svc := range store.Services.GetAll() {
 		if !isServiceAnnotated4Gateway(svc, gw) {
 			r.log.V(4).Info("Skipping service: not annotated for gateway", "svc",
-				store.GetObjectKey(svc), "gateway", store.GetObjectKey(svc))
+				store.GetObjectKey(svc), "gateway", store.GetObjectKey(gw))
 			continue
 		}
 
 		if !store.IsOwner(gw, svc, "Gateway") {
 			r.log.V(4).Info("Skipping service: no owner-reference to gateway", "svc",
-				store.GetObjectKey(svc), "gateway", store.GetObjectKey(svc))
+				store.GetObjectKey(svc), "gateway", store.GetObjectKey(gw))
 			continue
 		}
 
@@ -218,65 +221,48 @@ func (r *renderer) getPublicListenerAddr(svc *corev1.Service, gw *gwapiv1.Gatewa
 	return gwAddrPort{}, errors.New("Could not find usable public address for listener")
 }
 
-// first matching service-port and load-balancer service status
+// getLBAddr returns the load-balancer addresses of a service-port. IP is preferred over hostnames
+// (typical for AWS).
 func getLBAddr(svc *corev1.Service, spIndex int) *gwAddrPort {
-	for _, ingressStatus := range svc.Status.LoadBalancer.Ingress {
-		// if status contains per-service-port status
-		if len(ingressStatus.Ports) > 0 && spIndex < len(ingressStatus.Ports) {
-			// find the status for our service-port
-			spStatus := ingressStatus.Ports[spIndex]
-			if spStatus.Port != svc.Spec.Ports[spIndex].Port ||
-				spStatus.Protocol != svc.Spec.Ports[spIndex].Protocol {
-				continue
-			}
-
-			// if IP address is available, use it
-			if ingressStatus.IP != "" {
-				return &gwAddrPort{
-					aType: gwapiv1.IPAddressType,
-					addr:  ingressStatus.IP,
-					port:  int(spStatus.Port),
-				}
-			}
-
-			// fallback to Hostname (typically for AWS)
-			if ingressStatus.Hostname != "" {
-				return &gwAddrPort{
-					aType: gwapiv1.HostnameAddressType,
-					addr:  ingressStatus.Hostname,
-					port:  int(spStatus.Port),
-				}
-			}
-		}
+	sp := svc.Spec.Ports[spIndex]
+	ingresses := svc.Status.LoadBalancer.Ingress
+	portMatches := func(ing corev1.LoadBalancerIngress) bool {
+		return spIndex < len(ing.Ports) && ing.Ports[spIndex].Port == sp.Port &&
+			ing.Ports[spIndex].Protocol == sp.Protocol
 	}
 
-	// some load-balancer controllers do not include a status.Ingress[x].Ports substatus: we
-	// fall back to the first load-balancer IP we find and use the port from the service-port
-	// as a port
-	if len(svc.Status.LoadBalancer.Ingress) > 0 {
-		ingressStatus := svc.Status.LoadBalancer.Ingress[0]
+	i := slices.IndexFunc(ingresses, func(ing corev1.LoadBalancerIngress) bool {
+		return portMatches(ing) && (ing.IP != "" || ing.Hostname != "")
+	})
+	if i < 0 {
+		i = 0
+	}
+	if i >= len(ingresses) {
+		return nil
+	}
 
-		// if IP address is available, use it
-		if ingressStatus.IP != "" {
-			return &gwAddrPort{
-				aType: gwapiv1.IPAddressType,
-				addr:  ingressStatus.IP,
-				port:  int(svc.Spec.Ports[spIndex].Port),
+	ing := ingresses[i]
+	switch {
+	case ing.IP != "":
+		ap := &gwAddrPort{aType: gwapiv1.IPAddressType, addr: ing.IP, port: int(sp.Port),
+			addrs: []string{ing.IP}}
+		for _, other := range ingresses {
+			if other.IP != "" && !slices.Contains(ap.addrs, other.IP) &&
+				(spIndex >= len(other.Ports) || portMatches(other)) {
+				ap.addrs = append(ap.addrs, other.IP)
 			}
 		}
-
-		// fallback to Hostname (typically for AWS)
-		if ingressStatus.Hostname != "" {
-			return &gwAddrPort{
-				aType: gwapiv1.HostnameAddressType,
-				addr:  ingressStatus.Hostname,
-				port:  int(svc.Spec.Ports[spIndex].Port),
-			}
-		}
+		return ap
+	case ing.Hostname != "":
+		return &gwAddrPort{aType: gwapiv1.HostnameAddressType, addr: ing.Hostname, port: int(sp.Port)}
 	}
 
 	return nil
 }
+
+// setServiceIPFamilyPolicy sets the IP-family policy on a Gateway's Service, once its type and
+// requested address are set. The default lets the apiserver apply the cluster default.
+var setServiceIPFamilyPolicy = func(_ *corev1.Service, _ licensemgr.Manager) {}
 
 func (r *renderer) createLbService4Gateway(c *RenderContext, gw *gwapiv1.Gateway) (*corev1.Service, map[string]int) {
 	if len(gw.Spec.Listeners) == 0 {
@@ -290,9 +276,41 @@ func (r *renderer) createLbService4Gateway(c *RenderContext, gw *gwapiv1.Gateway
 		opdefault.RelatedGatewayNamespace: gw.GetNamespace(),
 		opdefault.RelatedGatewayKey:       gw.GetName(),
 	}
+
+	// labels from the GatewayConfig: mandatory labels cannot be overridden, and an invalid label
+	// would make the API server reject the whole Service
+	userLabels := make(map[string]string, len(c.gwConf.Spec.LoadBalancerServiceLabels))
+	for k, v := range c.gwConf.Spec.LoadBalancerServiceLabels {
+		if _, ok := mandatoryLabels[k]; ok {
+			r.log.V(2).Info("Ignoring reserved LoadBalancer service label", "gateway-config",
+				store.GetObjectKey(c.gwConf), "label", k)
+			continue
+		}
+		if errs := append(validation.IsQualifiedName(k), validation.IsValidLabelValue(v)...); len(errs) > 0 {
+			r.log.V(2).Info("Ignoring invalid LoadBalancer service label", "gateway-config",
+				store.GetObjectKey(c.gwConf), "label", k, "errors", errs)
+			continue
+		}
+		userLabels[k] = v
+	}
+	requestedLabels := mergeMaps(userLabels, mandatoryLabels)
+	managedLabels := store.FormatManagedKeys(userLabels)
+
+	// annotations from the GatewayConfig: an invalid annotation would make the API server reject
+	// the whole Service, Gateway annotations have already been validated by the API server
+	gwConfAnnotations := make(map[string]string, len(c.gwConf.Spec.LoadBalancerServiceAnnotations))
+	for k, v := range c.gwConf.Spec.LoadBalancerServiceAnnotations {
+		if errs := validation.IsQualifiedName(strings.ToLower(k)); len(errs) > 0 {
+			r.log.V(2).Info("Ignoring invalid LoadBalancer service annotation", "gateway-config",
+				store.GetObjectKey(c.gwConf), "annotation", k, "errors", errs)
+			continue
+		}
+		gwConfAnnotations[k] = v
+	}
+
 	requestedAnnotations := mergeMaps(
 		// base: GatewayConfig.Spec.LBServiceAnnotations
-		c.gwConf.Spec.LoadBalancerServiceAnnotations,
+		gwConfAnnotations,
 		// Gateway annotations override base
 		gw.Annotations,
 		// related gateway is always included!
@@ -300,14 +318,36 @@ func (r *renderer) createLbService4Gateway(c *RenderContext, gw *gwapiv1.Gateway
 			opdefault.RelatedGatewayKey: store.GetObjectKey(gw),
 		})
 
+	// Tightens potential footgun (these annotations should not be edited by users)
+	delete(requestedAnnotations, opdefault.ManagedAnnotationsAnnotationKey)
+	delete(requestedAnnotations, opdefault.ManagedLabelsAnnotationKey)
+
+	// track the annotations we add, except the STUNner-specific ones: mergeAnnotations already
+	// takes care of those
+	userAnnotations := make(map[string]string, len(requestedAnnotations))
+	for k, v := range requestedAnnotations {
+		if !isStunnerAnnotation(k) {
+			userAnnotations[k] = v
+		}
+	}
+	managedAnnotations := store.FormatManagedKeys(userAnnotations)
+
 	// Fetch the service as it exists in the store, this should prevent changing fields we shouldn't
 	svc := store.Services.GetObject(types.NamespacedName{Namespace: gw.GetNamespace(), Name: gw.GetName()})
 	if svc == nil {
+		// remember the labels and annotations we add so that we can remove them later
+		if managedLabels != "" {
+			requestedAnnotations[opdefault.ManagedLabelsAnnotationKey] = managedLabels
+		}
+		if managedAnnotations != "" {
+			requestedAnnotations[opdefault.ManagedAnnotationsAnnotationKey] = managedAnnotations
+		}
+
 		svc = &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace:   gw.GetNamespace(),
 				Name:        gw.GetName(),
-				Labels:      mandatoryLabels,
+				Labels:      requestedLabels,
 				Annotations: requestedAnnotations,
 			},
 			Spec: corev1.ServiceSpec{
@@ -317,26 +357,34 @@ func (r *renderer) createLbService4Gateway(c *RenderContext, gw *gwapiv1.Gateway
 			},
 		}
 	} else {
+		// remove the labels and annotations we added earlier but no longer need
+		labels := maps.Clone(svc.GetLabels())
+		prevLabels := svc.GetAnnotations()[opdefault.ManagedLabelsAnnotationKey]
+		store.PruneManagedKeys(labels, prevLabels, managedLabels)
+
+		annotations := maps.Clone(svc.GetAnnotations())
+		prevAnnotations := annotations[opdefault.ManagedAnnotationsAnnotationKey]
+		store.PruneManagedKeys(annotations, prevAnnotations, managedAnnotations)
+
+		// keep the annotations (even if empty) while there is something to remove, the updater
+		// needs them to prune the live object
+		if managedLabels != "" || prevLabels != "" {
+			requestedAnnotations[opdefault.ManagedLabelsAnnotationKey] = managedLabels
+		}
+		if managedAnnotations != "" || prevAnnotations != "" {
+			requestedAnnotations[opdefault.ManagedAnnotationsAnnotationKey] = managedAnnotations
+		}
+
 		// mandatory labels and annotations must always be there
-		svc.SetLabels(mergeMaps(svc.GetLabels(), mandatoryLabels))
-		svc.SetAnnotations(mergeAnnotations(svc.GetAnnotations(),
-			mergeMaps(gw.GetAnnotations(), requestedAnnotations)))
+		svc.SetLabels(mergeMaps(labels, requestedLabels))
+		svc.SetAnnotations(mergeAnnotations(annotations, requestedAnnotations))
 	}
 
 	// set selectors
-	switch config.DataplaneMode {
-	case config.DataplaneModeLegacy:
-		// legacy mode: note that this may break for multiple gateway hierarchies but we
-		// leave it as is for compatibility
-		svc.Spec.Selector = map[string]string{
-			opdefault.AppLabelKey: opdefault.AppLabelValue,
-		}
-	case config.DataplaneModeManaged:
-		svc.Spec.Selector = map[string]string{
-			opdefault.AppLabelKey:             opdefault.AppLabelValue,
-			opdefault.RelatedGatewayNamespace: gw.GetNamespace(),
-			opdefault.RelatedGatewayKey:       gw.GetName(),
-		}
+	svc.Spec.Selector = map[string]string{
+		opdefault.AppLabelKey:             opdefault.AppLabelValue,
+		opdefault.RelatedGatewayNamespace: gw.GetNamespace(),
+		opdefault.RelatedGatewayKey:       gw.GetName(),
 	}
 
 	// Service type
@@ -353,8 +401,6 @@ func (r *renderer) createLbService4Gateway(c *RenderContext, gw *gwapiv1.Gateway
 		svc.Spec.Type = corev1.ServiceTypeClusterIP
 	case "NodePort":
 		svc.Spec.Type = corev1.ServiceTypeNodePort
-	case "ExternalName":
-		svc.Spec.Type = corev1.ServiceTypeExternalName
 	case "LoadBalancer":
 		svc.Spec.Type = corev1.ServiceTypeLoadBalancer
 	default:
@@ -378,7 +424,7 @@ func (r *renderer) createLbService4Gateway(c *RenderContext, gw *gwapiv1.Gateway
 		(svc.Spec.Type == corev1.ServiceTypeNodePort || svc.Spec.Type == corev1.ServiceTypeLoadBalancer) {
 		svc.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyLocal
 	} else {
-		svc.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyType("")
+		svc.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicy("")
 	}
 
 	// NodePort
@@ -394,20 +440,18 @@ func (r *renderer) createLbService4Gateway(c *RenderContext, gw *gwapiv1.Gateway
 		}
 	}
 
-	if len(listenerNodeports) != 0 {
-		for k, v := range listenerNodeports {
-			found := false
-			for _, l := range gw.Spec.Listeners {
-				if string(l.Name) == k {
-					found = true
-					break
-				}
+	for k, v := range listenerNodeports {
+		found := false
+		for _, l := range gw.Spec.Listeners {
+			if string(l.Name) == k {
+				found = true
+				break
 			}
-			if !found {
-				// no need to delete: later we won't use this listener key anyway
-				r.log.Info("Could not enforce nodeport: unknown listener", "gateway",
-					store.GetObjectKey(gw), "listener-name", k, "nodeport", v)
-			}
+		}
+		if !found {
+			// no need to delete: later we won't use this listener key anyway
+			r.log.Info("Could not enforce nodeport: unknown listener", "gateway",
+				store.GetObjectKey(gw), "listener-name", k, "nodeport", v)
 		}
 	}
 
@@ -442,9 +486,8 @@ func (r *renderer) createLbService4Gateway(c *RenderContext, gw *gwapiv1.Gateway
 	// copy all listener ports/protocols from the gateway
 	ports := []corev1.ServicePort{}
 	serviceProto := ""
+	usedPorts := map[string]bool{}
 	for _, l := range gw.Spec.Listeners {
-		var proto string
-
 		proto, err := r.getServiceProtocol(l.Protocol)
 		if err != nil {
 			continue
@@ -463,6 +506,16 @@ func (r *renderer) createLbService4Gateway(c *RenderContext, gw *gwapiv1.Gateway
 				"service-protocol", serviceProto)
 			continue
 		}
+
+		// a conflicted listener gets no port: the API server refuses duplicate ports
+		key := fmt.Sprintf("%s/%d", serviceProto, l.Port)
+		if usedPorts[key] {
+			c.log.V(1).Info("createLbService4Gateway: refusing to add listener to service as "+
+				"another listener already uses the port", "gateway", store.GetObjectKey(gw),
+				"listener", l.Name, "port", key)
+			continue
+		}
+		usedPorts[key] = true
 
 		ports = append(ports, corev1.ServicePort{
 			Name:     string(l.Name),
@@ -504,8 +557,8 @@ func (r *renderer) createLbService4Gateway(c *RenderContext, gw *gwapiv1.Gateway
 
 	// Set session affinity
 	disableSessionAffinity := false
-	if v, ok := annotations[opdefault.DisableSessionAffiffinityAnnotationKey]; ok &&
-		strings.ToLower(v) == opdefault.DisableSessionAffiffinityAnnotationValue {
+	if v, ok := annotations[opdefault.DisableSessionAffinityAnnotationKey]; ok &&
+		strings.ToLower(v) == opdefault.DisableSessionAffinityAnnotationValue {
 		disableSessionAffinity = true
 	}
 
@@ -534,12 +587,12 @@ func (r *renderer) createLbService4Gateway(c *RenderContext, gw *gwapiv1.Gateway
 
 	// forward the first requested address to Kubernetes
 	if len(gw.Spec.Addresses) > 0 {
-		if gw.Spec.Addresses[0].Type == nil ||
-			(gw.Spec.Addresses[0].Type != nil &&
-				*gw.Spec.Addresses[0].Type == gwapiv1.IPAddressType) {
+		if gw.Spec.Addresses[0].Type == nil || *gw.Spec.Addresses[0].Type == gwapiv1.IPAddressType {
 			svc.Spec.LoadBalancerIP = gw.Spec.Addresses[0].Value
 		}
 	}
+
+	setServiceIPFamilyPolicy(svc, r.licmgr)
 
 	// no valid listener in gateway: refuse to create a service
 	if len(svc.Spec.Ports) == 0 {
@@ -559,20 +612,16 @@ func (r *renderer) createLbService4Gateway(c *RenderContext, gw *gwapiv1.Gateway
 
 // getServiceProtocol returns the sercice-compatible protocol for a listener
 func (r *renderer) getServiceProtocol(proto gwapiv1.ProtocolType) (string, error) {
-	protocol, err := getProtocol(proto)
+	protocol, _, err := getProtocol(proto)
 	if err != nil {
 		return "", err
 	}
 
 	var serviceProto string
 	switch protocol {
-	case stnrconfv1.ListenerProtocolUDP, stnrconfv1.ListenerProtocolDTLS:
+	case stnrapiv2.ProtocolUDP, stnrapiv2.ProtocolDTLS:
 		serviceProto = "UDP"
-	case stnrconfv1.ListenerProtocolTURNUDP, stnrconfv1.ListenerProtocolTURNDTLS:
-		serviceProto = "UDP"
-	case stnrconfv1.ListenerProtocolTURNTCP, stnrconfv1.ListenerProtocolTURNTLS:
-		serviceProto = "TCP"
-	case stnrconfv1.ListenerProtocolTCP, stnrconfv1.ListenerProtocolTLS:
+	case stnrapiv2.ProtocolTCP, stnrapiv2.ProtocolTLS:
 		serviceProto = "TCP"
 	default:
 		return "", NewNonCriticalError(InvalidProtocol)
@@ -599,8 +648,9 @@ func mergeServicePorts(existingSp, stnrSp []corev1.ServicePort) []corev1.Service
 		sp := existingSp[spIdx].DeepCopy()
 		sp.Protocol = stnrSp[i].Protocol
 		sp.Port = stnrSp[i].Port
-		// do not touch ndoeport and targetport: if requested in an annotation then we will
-		// update these later, otherwise leave them as chosen by K8s
+		// keep the nodeport chosen by K8s, but not the targetport: K8s defaulted it to the old
+		// port, so it follows the listener port; an annotation sets either later
+		sp.TargetPort = stnrSp[i].TargetPort
 		ret = append(ret, *sp)
 	}
 
@@ -616,29 +666,14 @@ func getServicePortsFromAnn(v string) (map[string]int, error) {
 		// try our best to parse: add missing curlies
 		v = "{" + v + "}"
 		if err := json.Unmarshal([]byte(v), &kvs); err != nil {
-			// Service return the original error
-			return map[string]int{}, fmt.Errorf("Could node parse port annotation as a "+
+			// return the original error
+			return map[string]int{}, fmt.Errorf("Could not parse port annotation as a "+
 				"formatted list of key-value pairs: %w", ret)
 		}
 	}
 
 	return kvs, nil
 }
-
-// // fallback
-// func getServiceNodePortForSingleListener(v string, gw *gwapiv1.Gateway) (map[string]int, error) {
-// 	// parse as int
-// 	kvs := make(map[string]int)
-// 	if gw != nil && len(gw.Spec.Listeners) == 1 {
-// 		if i, err := strconv.Atoi(v); err != nil {
-// 			return map[string]int{}, fmt.Errorf("Could not parse "+
-// 				"nodeport annotation as int (listener-num: 1): %w", ret)
-// 		}
-// 		kvs[string(gw.Spec.Listeners[0].Name)] = i
-// 	}
-
-// 	return kvs, nil
-// }
 
 func setHealthCheck(annotations map[string]string, svc *corev1.Service) (int32, error) {
 	var healthCheckPort int32
@@ -671,11 +706,11 @@ func setHealthCheck(annotations map[string]string, svc *corev1.Service) (int32, 
 	healthCheckName := "gateway-health-check"
 	if healthCheckPort > 0 && healthCheckProtocol != "" {
 		servicePortExists := false
-		for _, s := range svc.Spec.Ports {
-			if string(s.Name) == healthCheckName {
+		for i := range svc.Spec.Ports {
+			if svc.Spec.Ports[i].Name == healthCheckName {
 				// found one, let's update it and move on
-				s.Protocol = corev1.Protocol(healthCheckProtocol)
-				s.Port = int32(healthCheckPort)
+				svc.Spec.Ports[i].Protocol = corev1.Protocol(healthCheckProtocol)
+				svc.Spec.Ports[i].Port = healthCheckPort
 				servicePortExists = true
 				break
 			}
@@ -684,10 +719,10 @@ func setHealthCheck(annotations map[string]string, svc *corev1.Service) (int32, 
 			svc.Spec.Ports = append(svc.Spec.Ports, corev1.ServicePort{
 				Name:     healthCheckName,
 				Protocol: corev1.Protocol(healthCheckProtocol),
-				Port:     int32(healthCheckPort),
+				Port:     healthCheckPort,
 			})
 		}
-		return int32(healthCheckPort), nil
+		return healthCheckPort, nil
 	}
 	return 0, nil
 }
@@ -712,9 +747,9 @@ func mergeAnnotations(svcA, gwA map[string]string) map[string]string {
 
 	// remove STUNner-specific annotations that do not exist in the gw
 	for k := range svcA {
-		// only STUNner-specifc annotations are special-cased, everything else are free to
+		// only STUNner-specific annotations are special-cased, everything else are free to
 		// be set by the user
-		if !strings.HasPrefix(strings.ToLower(k), stnrgwv1.GroupVersion.Group) {
+		if !isStunnerAnnotation(k) {
 			continue
 		}
 
@@ -726,7 +761,12 @@ func mergeAnnotations(svcA, gwA map[string]string) map[string]string {
 	return mergedMap
 }
 
-// find the ClusterIP associated with a service
+// isStunnerAnnotation reports whether an annotation key is STUNner-specific.
+func isStunnerAnnotation(k string) bool {
+	return strings.HasPrefix(strings.ToLower(k), stnrgwv1.GroupVersion.Group+"/")
+}
+
+// find the ClusterIPs associated with a service, one per family
 func getClusterIP(n types.NamespacedName) ([]string, error) {
 	ret := []string{}
 
@@ -740,6 +780,11 @@ func getClusterIP(n types.NamespacedName) ([]string, error) {
 	}
 
 	ret = append(ret, s.Spec.ClusterIP)
+	for _, ip := range s.Spec.ClusterIPs {
+		if ip != s.Spec.ClusterIP {
+			ret = append(ret, ip)
+		}
+	}
 
 	return ret, nil
 }

@@ -5,10 +5,10 @@ import (
 
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
-	"github.com/l7mp/stunner-gateway-operator/internal/event"
-	"github.com/l7mp/stunner-gateway-operator/internal/store"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/event"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
 )
 
 // RenderContext contains the GatewayClass and the GatewayConfig for the current rendering task,
@@ -48,9 +48,11 @@ func (r *RenderContext) Merge(mergeable *RenderContext) {
 	store.Merge(upsertQueue1.GatewayClasses, upsertQueue2.GatewayClasses)
 	store.Merge(upsertQueue1.Gateways, upsertQueue2.Gateways)
 	store.Merge(upsertQueue1.UDPRoutes, upsertQueue2.UDPRoutes)
-	store.Merge(upsertQueue1.UDPRoutesV1A2, upsertQueue2.UDPRoutesV1A2)
+	store.Merge(upsertQueue1.UDPRoutesGwAPI, upsertQueue2.UDPRoutesGwAPI)
+	store.Merge(upsertQueue1.TCPRoutes, upsertQueue2.TCPRoutes)
+	store.Merge(upsertQueue1.TCPRoutesGwAPI, upsertQueue2.TCPRoutesGwAPI)
+	store.Merge(upsertQueue1.TURNRoutes, upsertQueue2.TURNRoutes)
 	store.Merge(upsertQueue1.Services, upsertQueue2.Services)
-	store.Merge(upsertQueue1.ConfigMaps, upsertQueue2.ConfigMaps)
 	store.Merge(upsertQueue1.Deployments, upsertQueue2.Deployments)
 	store.Merge(upsertQueue1.DaemonSets, upsertQueue2.DaemonSets)
 
@@ -60,9 +62,11 @@ func (r *RenderContext) Merge(mergeable *RenderContext) {
 	store.Merge(deleteQueue1.GatewayClasses, deleteQueue2.GatewayClasses)
 	store.Merge(deleteQueue1.Gateways, deleteQueue2.Gateways)
 	store.Merge(deleteQueue1.UDPRoutes, deleteQueue2.UDPRoutes)
-	store.Merge(deleteQueue1.UDPRoutesV1A2, deleteQueue2.UDPRoutesV1A2)
+	store.Merge(deleteQueue1.UDPRoutesGwAPI, deleteQueue2.UDPRoutesGwAPI)
+	store.Merge(deleteQueue1.TCPRoutes, deleteQueue2.TCPRoutes)
+	store.Merge(deleteQueue1.TCPRoutesGwAPI, deleteQueue2.TCPRoutesGwAPI)
+	store.Merge(deleteQueue1.TURNRoutes, deleteQueue2.TURNRoutes)
 	store.Merge(deleteQueue1.Services, deleteQueue2.Services)
-	store.Merge(deleteQueue1.ConfigMaps, deleteQueue2.ConfigMaps)
 	store.Merge(deleteQueue1.Deployments, deleteQueue2.Deployments)
 	store.Merge(deleteQueue1.DaemonSets, deleteQueue2.DaemonSets)
 

@@ -1,6 +1,7 @@
 package testutils
 
 import (
+	"encoding/base64"
 	"fmt"
 
 	appv1 "k8s.io/api/apps/v1"
@@ -10,11 +11,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
-	gwapiv1a2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
 
-	opdefault "github.com/l7mp/stunner-gateway-operator/pkg/config"
+	opdefault "github.com/l7mp/stunner-gateway-operator/v2/pkg/config"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
 )
 
 var (
@@ -29,8 +29,9 @@ var (
 	TestLabelName        = "testlabel"
 	TestLabelValue       = "testvalue"
 	TestSectionName      = gwapiv1.SectionName("gateway-1-listener-udp")
-	TestCert64           = "dGVzdGNlcnQ=" // "testcert"
-	TestKey64            = "dGVzdGtleQ==" // "testkey"
+	TestSectionNameTCP   = gwapiv1.SectionName("gateway-1-listener-tcp")
+	TestCert64           = base64.StdEncoding.EncodeToString([]byte(TestCertPEM))
+	TestKey64            = base64.StdEncoding.EncodeToString([]byte(TestKeyPEM))
 	TestReplicas         = int32(3)
 	TestTerminationGrace = int64(60)
 	TestImagePullPolicy  = corev1.PullAlways
@@ -47,7 +48,6 @@ var (
 		Requests: TestResourceRequest,
 	}
 	TestPort        = gwapiv1.PortNumber(1)
-	TestEndPort     = gwapiv1.PortNumber(2)
 	TestPortUDPName = "udp-port"
 	TestProtocolUDP = corev1.ProtocolUDP
 	TestPortTCPName = "tcp-port"
@@ -126,19 +126,41 @@ var TestUDPRoute = stnrgwv1.UDPRoute{
 		Name:      "udproute-ok",
 		Namespace: "testnamespace",
 	},
-	Spec: stnrgwv1.UDPRouteSpec{
+	Spec: stnrgwv1.RouteSpec{
 		CommonRouteSpec: gwapiv1.CommonRouteSpec{
 			ParentRefs: []gwapiv1.ParentReference{{
 				Name:        "gateway-1",
 				SectionName: &TestSectionName,
 			}},
 		},
-		Rules: []stnrgwv1.UDPRouteRule{{
+		Rules: []stnrgwv1.RouteRule{{
 			BackendRefs: []stnrgwv1.BackendRef{{
 				BackendObjectReference: stnrgwv1.BackendObjectReference{
 					Name: gwapiv1.ObjectName("testservice-ok"),
 					// Port:    &TestPort,
-					// EndPort: &TestEndPort,
+				},
+			}},
+		}},
+	},
+}
+
+// TCPRoute
+var TestTCPRoute = stnrgwv1.TCPRoute{
+	ObjectMeta: metav1.ObjectMeta{
+		Name:      "tcproute-ok",
+		Namespace: "testnamespace",
+	},
+	Spec: stnrgwv1.RouteSpec{
+		CommonRouteSpec: gwapiv1.CommonRouteSpec{
+			ParentRefs: []gwapiv1.ParentReference{{
+				Name:        "gateway-1",
+				SectionName: &TestSectionNameTCP,
+			}},
+		},
+		Rules: []stnrgwv1.RouteRule{{
+			BackendRefs: []stnrgwv1.BackendRef{{
+				BackendObjectReference: stnrgwv1.BackendObjectReference{
+					Name: gwapiv1.ObjectName("testservice-ok"),
 				},
 			}},
 		}},
@@ -162,13 +184,11 @@ var TestSvc = corev1.Service{
 				Name:     "udp-ok",
 				Protocol: corev1.ProtocolUDP,
 				Port:     1,
-				// NodePort: 30001,
 			},
 			{
 				Name:     "tcp-ok",
 				Protocol: corev1.ProtocolTCP,
 				Port:     2,
-				// NodePort: 30002,
 			},
 		},
 	},
@@ -203,29 +223,6 @@ var TestNode = corev1.Node{
 			Address: "1.2.3.4",
 		}},
 	},
-}
-
-// Endpoints for the TestSvc
-var TestEndpoint = corev1.Endpoints{
-	ObjectMeta: metav1.ObjectMeta{
-		Namespace: "testnamespace",
-		Name:      "testservice-ok", // must be the same as the service!
-	},
-	Subsets: []corev1.EndpointSubset{{
-		Addresses: []corev1.EndpointAddress{{
-			IP: "1.2.3.4",
-		}, {
-			IP: "1.2.3.5",
-		}},
-		NotReadyAddresses: []corev1.EndpointAddress{{
-			IP: "1.2.3.6",
-		}},
-		Ports: []corev1.EndpointPort{},
-	}, {
-		Addresses: []corev1.EndpointAddress{{
-			IP: "1.2.3.7",
-		}},
-	}},
 }
 
 // EndpointSlice for the TestSvc
@@ -280,6 +277,28 @@ var TestEndpointSlice = discoveryv1.EndpointSlice{
 	}},
 }
 
+// TestCertPEM and TestKeyPEM are a self-signed P-256 key pair for TLS tests.
+const (
+	TestCertPEM = `-----BEGIN CERTIFICATE-----
+MIIBhjCCASugAwIBAgIUQHr4eTQPbJIaPt4FPB8FbA0WsOQwCgYIKoZIzj0EAwIw
+FzEVMBMGA1UEAwwMc3R1bm5lci50ZXN0MCAXDTI2MTAyNTE4MjY1NloYDzIxMjYx
+MDAxMTgyNjU2WjAXMRUwEwYDVQQDDAxzdHVubmVyLnRlc3QwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAARYXRAPRZAsZSfnJlh/XWzMCiGIw5Isqhc1YjrylRuNlGGr
+r8I5keSUj5lyYErhZrU/XvPKLQvArTr4Bkdhq4RWo1MwUTAdBgNVHQ4EFgQUt5/L
+OZQyfI2vYUIfA/e4cHPFPO4wHwYDVR0jBBgwFoAUt5/LOZQyfI2vYUIfA/e4cHPF
+PO4wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNJADBGAiEAxa5eLc3Wqy3h
+tpqbPgbdVC14IMz4Iihoh/wRK1483WQCIQDn3rriB9z9RB8eaxpNvVW58f6MBRM4
+zGGFhwihglIe5Q==
+-----END CERTIFICATE-----
+`
+	TestKeyPEM = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQglQXKcucX7qrmQjY9
+847+urPw30V/AnyDI/ObwaNE8RmhRANCAARYXRAPRZAsZSfnJlh/XWzMCiGIw5Is
+qhc1YjrylRuNlGGrr8I5keSUj5lyYErhZrU/XvPKLQvArTr4Bkdhq4RW
+-----END PRIVATE KEY-----
+`
+)
+
 // TestSecret for TLS tests
 var TestSecret = corev1.Secret{
 	ObjectMeta: metav1.ObjectMeta{
@@ -288,8 +307,8 @@ var TestSecret = corev1.Secret{
 	},
 	Type: corev1.SecretTypeTLS,
 	Data: map[string][]byte{
-		"tls.crt": []byte("testcert"),
-		"tls.key": []byte("testkey"),
+		"tls.crt": []byte(TestCertPEM),
+		"tls.key": []byte(TestKeyPEM),
 	},
 }
 
@@ -304,6 +323,43 @@ var TestAuthSecret = corev1.Secret{
 		"username": []byte("ext-testuser"),
 		"password": []byte("ext-testpass"),
 		"secret":   []byte("ext-secret"),
+	},
+}
+
+// TURNRoute
+var TestTURNRoute = stnrgwv1.TURNRoute{
+	ObjectMeta: metav1.ObjectMeta{
+		Name:      "turnroute-ok",
+		Namespace: "testnamespace",
+	},
+	Spec: stnrgwv1.TURNRouteSpec{
+		CommonRouteSpec: gwapiv1.CommonRouteSpec{
+			ParentRefs: []gwapiv1.ParentReference{{
+				Name:        "gateway-1",
+				SectionName: &TestSectionName,
+			}},
+		},
+		Tunnel: stnrgwv1.TURNTunnel{
+			URI:      "turns:turn.example.com:443?transport=tcp",
+			AuthRef:  &gwapiv1.SecretObjectReference{Name: "testtunnelsecret-ok"},
+			Insecure: true,
+			SNI:      "sni.example.com",
+		},
+	},
+}
+
+// Tunnel auth Secret of the TURNRoute
+var TestTunnelSecret = corev1.Secret{
+	ObjectMeta: metav1.ObjectMeta{
+		Namespace: "testnamespace",
+		Name:      "testtunnelsecret-ok",
+	},
+	Type: corev1.SecretTypeOpaque,
+	Data: map[string][]byte{
+		"type":     []byte("static"),
+		"realm":    []byte("upstream.example.com"),
+		"username": []byte("tunnel-user"),
+		"password": []byte("tunnel-pass"),
 	},
 }
 
@@ -336,22 +392,46 @@ var TestDataplane = stnrgwv1.Dataplane{
 	},
 }
 
-// For backward compatibility
-var TestUDPRouteV1A2 = gwapiv1a2.UDPRoute{
+// TestTCPRouteV1 is an official Gateway API v1 TCPRoute mirroring TestTCPRoute.
+var TestTCPRouteV1 = gwapiv1.TCPRoute{
+	ObjectMeta: metav1.ObjectMeta{
+		Name:      "tcproute-ok",
+		Namespace: "testnamespace",
+	},
+	Spec: gwapiv1.TCPRouteSpec{
+		CommonRouteSpec: gwapiv1.CommonRouteSpec{
+			ParentRefs: []gwapiv1.ParentReference{{
+				Name:        "gateway-1",
+				SectionName: &TestSectionNameTCP,
+			}},
+		},
+		Rules: []gwapiv1.TCPRouteRule{{
+			BackendRefs: []gwapiv1.BackendRef{{
+				BackendObjectReference: gwapiv1.BackendObjectReference{
+					Name: gwapiv1.ObjectName("testservice-ok"),
+					Port: &TestPort,
+				},
+			}},
+		}},
+	},
+}
+
+// TestUDPRouteV1 is an official Gateway API v1 UDPRoute mirroring TestUDPRoute.
+var TestUDPRouteV1 = gwapiv1.UDPRoute{
 	ObjectMeta: metav1.ObjectMeta{
 		Name:      "udproute-ok",
 		Namespace: "testnamespace",
 	},
-	Spec: gwapiv1a2.UDPRouteSpec{
+	Spec: gwapiv1.UDPRouteSpec{
 		CommonRouteSpec: gwapiv1.CommonRouteSpec{
 			ParentRefs: []gwapiv1.ParentReference{{
 				Name:        "gateway-1",
 				SectionName: &TestSectionName,
 			}},
 		},
-		Rules: []gwapiv1a2.UDPRouteRule{{
-			BackendRefs: []gwapiv1a2.BackendRef{{
-				BackendObjectReference: gwapiv1a2.BackendObjectReference{
+		Rules: []gwapiv1.UDPRouteRule{{
+			BackendRefs: []gwapiv1.BackendRef{{
+				BackendObjectReference: gwapiv1.BackendObjectReference{
 					Name: gwapiv1.ObjectName("testservice-ok"),
 					// port is mandatory
 					Port: &TestPort,

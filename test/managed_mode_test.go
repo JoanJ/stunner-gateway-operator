@@ -44,38 +44,36 @@ import (
 	ctrlutil "sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
-	gwapiv1a2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
 
-	"github.com/l7mp/stunner-gateway-operator/internal/config"
-	"github.com/l7mp/stunner-gateway-operator/internal/store"
-	"github.com/l7mp/stunner-gateway-operator/internal/testutils"
-	opdefault "github.com/l7mp/stunner-gateway-operator/pkg/config"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/config"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/testutils"
+	opdefault "github.com/l7mp/stunner-gateway-operator/v2/pkg/config"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
-	stnrv1 "github.com/l7mp/stunner/pkg/apis/v1"
-	cdsclient "github.com/l7mp/stunner/pkg/config/client"
-	"github.com/l7mp/stunner/pkg/logger"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
+	stnrapiv2 "github.com/l7mp/stunner/v2/pkg/apis/v2"
+	cdsclient "github.com/l7mp/stunner/v2/pkg/config/client"
+	"github.com/l7mp/stunner/v2/pkg/logger"
 )
 
 func testManagedMode() {
 	// SINGLE GATEWAY
 	Context("When creating a minimal set of API resources", Ordered, Label("managed"), func() {
-		var conf *stnrv1.StunnerConfig
+		var conf *stnrapiv2.StunnerConfig
 		var clientCtx context.Context
 		var clientCancel context.CancelFunc
-		var ch chan *stnrv1.StunnerConfig
+		var ch chan *stnrapiv2.StunnerConfig
 		var cdsClient cdsclient.Client
 		var licenseClient cdsclient.LicenseStatusClient
 
 		BeforeAll(func() {
-			config.EnableEndpointDiscovery = true
 			config.EnableRelayToClusterIP = true
 
 			clientCtx, clientCancel = context.WithCancel(context.Background())
-			ch = make(chan *stnrv1.StunnerConfig, 128)
+			ch = make(chan *stnrapiv2.StunnerConfig, 128)
 			var err error
 			log := logger.NewLoggerFactory(stunnerLogLevel)
-			cdsClient, err = cdsclient.New(cdsServerAddr, "testnamespace/gateway-1", "", log)
+			cdsClient, err = cdsclient.New(cdsServerAddr, "testnamespace/gateway-1", nil, log)
 			Expect(err).Should(Succeed())
 			Expect(cdsClient.Watch(clientCtx, ch, false)).Should(Succeed())
 			licenseClient, err = cdsclient.NewLicenseStatusClient(cdsServerAddr, log.NewLogger("license-status"))
@@ -83,14 +81,13 @@ func testManagedMode() {
 		})
 
 		AfterAll(func() {
-			config.EnableEndpointDiscovery = opdefault.DefaultEnableEndpointDiscovery
 			config.EnableRelayToClusterIP = opdefault.DefaultEnableRelayToClusterIP
 			clientCancel()
-			close(ch)
+			// do not close ch: the watcher may deliver an in-flight config after the
+			// cancel and would panic on a closed channel
 		})
 
 		It("should survive loading a minimal config", func() {
-			// switch EDS on
 			createOrUpdateGatewayClass(ctx, k8sClient, testGwClass, nil)
 			createOrUpdateGatewayConfig(ctx, k8sClient, testGwConfig, nil)
 			createOrUpdateGateway(ctx, k8sClient, testGw, nil)
@@ -131,13 +128,13 @@ func testManagedMode() {
 		It("should return a default licensing status", func() {
 			Eventually(func() bool {
 				status, err := licenseClient.LicenseStatus(ctx)
-				return err == nil && reflect.DeepEqual(status, stnrv1.NewEmptyLicenseStatus())
+				return err == nil && reflect.DeepEqual(status, stnrapiv2.NewEmptyLicenseStatus())
 			}, timeout, interval).Should(BeTrue())
 		})
 
 		It("should render a STUNner config with exactly 2 listeners", func() {
 			ctrl.Log.Info("trying to load STUNner config")
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
 				if len(c.Listeners) == 2 {
 					conf = c
@@ -158,7 +155,8 @@ func testManagedMode() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-udp"))
-			Expect(l.Protocol).Should(Equal("TURN-UDP"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(1))
 
 			l = conf.Listeners[1]
@@ -167,7 +165,8 @@ func testManagedMode() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-tcp"))
-			Expect(l.Protocol).Should(Equal("TURN-TCP"))
+			Expect(l.Protocol).Should(Equal("TCP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(2))
 		})
 
@@ -291,8 +290,8 @@ func testManagedMode() {
 			createOrUpdateService(ctx, k8sClient, testSvc, nil)
 
 			ctrl.Log.Info("trying to load STUNner config")
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
-				if len(c.Clusters) == 1 && len(c.Clusters[0].Endpoints) == 5 {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
+				if len(c.Clusters) == 1 && len(c.Clusters[0].Endpoints) == 2 {
 					conf = c
 					return true
 				}
@@ -310,10 +309,11 @@ func testManagedMode() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-udp"))
-			Expect(l.Protocol).Should(Equal("TURN-UDP"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(1))
-			Expect(l.Routes).To(HaveLen(1))
-			Expect(l.Routes[0]).Should(Equal("testnamespace/udproute-ok"))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(1))
+			Expect(serverOf(conf, l).Clusters[0]).Should(Equal("testnamespace/udproute-ok/udp"))
 
 			l = conf.Listeners[1]
 			if l.Name != "testnamespace/gateway-1/gateway-1-listener-tcp" {
@@ -321,21 +321,22 @@ func testManagedMode() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-tcp"))
-			Expect(l.Protocol).Should(Equal("TURN-TCP"))
+			Expect(l.Protocol).Should(Equal("TCP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(2))
-			Expect(l.Routes).Should(BeEmpty())
+			Expect(serverOf(conf, l).Clusters).Should(BeEmpty())
 
 			Expect(conf.Clusters).To(HaveLen(1))
 
 			c := conf.Clusters[0]
 
-			Expect(c.Name).Should(Equal("testnamespace/udproute-ok"))
+			Expect(c.Name).Should(Equal("testnamespace/udproute-ok/udp"))
 			Expect(c.Type).Should(Equal("STATIC"))
-			Expect(c.Endpoints).To(HaveLen(5))
+			Expect(c.Endpoints).To(HaveLen(2))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.4"))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.5"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.6"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.7"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.6"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.7"))
 		})
 
 		It("should set the Route status", func() {
@@ -385,7 +386,7 @@ func testManagedMode() {
 			createOrUpdateNode(ctx, k8sClient, testNode, nil)
 
 			ctrl.Log.Info("trying to load STUNner config")
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				// fmt.Printf("--------------------\nCHECKER 0: %#v\n--------------------\n", c)
 				// conf should have valid listener confs
 				if len(c.Listeners) != 2 || len(c.Clusters) != 1 {
@@ -402,6 +403,79 @@ func testManagedMode() {
 			}), timeout, interval).Should(BeTrue())
 		})
 
+		It("should set an IPv6 public address from the LoadBalancer service status", func() {
+			// envTest has no load-balancer controller, so simulate one writing an IPv6 ingress
+			// address into the LoadBalancer service status. The LB status outranks the NodePort
+			// fallback, so the listener public address must become the bare IPv6 literal (it is
+			// bracketed only when rendered into a turn: URI, per RFC 7065).
+			ctrl.Log.Info("setting an IPv6 ingress IP on the LoadBalancer service status")
+			setLBServiceIngressStatus(ctx, k8sClient, store.GetNamespacedName(testGw), "2001:db8::1")
+
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
+				if len(c.Listeners) != 2 || len(c.Clusters) != 1 {
+					return false
+				}
+				if c.Listeners[0].PublicAddr == "2001:db8::1" {
+					conf = c
+					return true
+				}
+				return false
+			}), timeout, interval).Should(BeTrue())
+
+			// clear the ingress status so the following specs see the NodePort fallback again
+			ctrl.Log.Info("clearing the LoadBalancer service status to restore the NodePort fallback")
+			setLBServiceIngressStatus(ctx, k8sClient, store.GetNamespacedName(testGw), "")
+
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
+				if len(c.Listeners) != 2 || len(c.Clusters) != 1 {
+					return false
+				}
+				if c.Listeners[0].PublicAddr == "1.2.3.4" {
+					conf = c
+					return true
+				}
+				return false
+			}), timeout, interval).Should(BeTrue())
+		})
+
+		It("should set an IPv6 public address from a NodePort node address", func() {
+			// with no LoadBalancer ingress, the public address falls back to the node's external IP
+			// plus the NodePort. Set an IPv6 external IP and check the listener public address
+			// becomes the bare IPv6 literal.
+			ctrl.Log.Info("setting an IPv6 External IP on the node")
+			statusUpdateNode(ctx, k8sClient, "testnode-ok", func(current *corev1.Node) {
+				current.Status.Addresses[1].Address = "2001:db8::2"
+			})
+
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
+				if len(c.Listeners) != 2 || len(c.Clusters) != 1 {
+					return false
+				}
+				if c.Listeners[0].PublicAddr == "2001:db8::2" {
+					conf = c
+					return true
+				}
+				return false
+			}), timeout, interval).Should(BeTrue())
+
+			// restore the IPv4 External IP for the specs that follow
+			ctrl.Log.Info("restoring the IPv4 External IP on the node")
+			statusUpdateNode(ctx, k8sClient, "testnode-ok", func(current *corev1.Node) {
+				current.Status.Addresses[1].Address = "1.2.3.4"
+			})
+
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
+				if len(c.Listeners) != 2 || len(c.Clusters) != 1 {
+					return false
+				}
+				if c.Listeners[0].PublicAddr == "1.2.3.4" {
+					conf = c
+					return true
+				}
+				return false
+			}), timeout, interval).Should(BeTrue())
+		})
+
 		It("should allow Gateway to set the Gateway Address", func() {
 			ctrl.Log.Info("re-loading gateway with specific address")
 			createOrUpdateGateway(ctx, k8sClient, testGw, func(current *gwapiv1.Gateway) {
@@ -412,7 +486,7 @@ func testManagedMode() {
 				}}
 			})
 
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
 				if len(c.Listeners) != 2 || len(c.Clusters) != 1 {
 					return false
@@ -439,7 +513,7 @@ func testManagedMode() {
 			ctrl.Log.Info("loading a Kubernetes Node")
 			createOrUpdateNode(ctx, k8sClient, testNode, nil)
 
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
 				if len(c.Listeners) != 2 || len(c.Clusters) != 1 {
 					return false
@@ -461,7 +535,7 @@ func testManagedMode() {
 				current.Status.Addresses[1].Address = "4.3.2.1"
 			})
 
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
 				if len(c.Listeners) != 2 || len(c.Clusters) != 1 {
 					return false
@@ -484,7 +558,7 @@ func testManagedMode() {
 				current.Status.Addresses[1].Type = corev1.NodeInternalIP
 			})
 
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
 				if len(c.Listeners) != 2 || len(c.Clusters) != 1 {
 					return false
@@ -513,7 +587,7 @@ func testManagedMode() {
 			})
 			Expect(err).Should(Succeed())
 
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
 				if len(c.Listeners) != 2 || len(c.Clusters) != 1 {
 					return false
@@ -539,7 +613,7 @@ func testManagedMode() {
 					opdefault.ExternalTrafficPolicyAnnotationValue
 			})
 
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
 				if len(c.Listeners) != 2 || len(c.Clusters) != 1 {
 					return false
@@ -567,7 +641,7 @@ func testManagedMode() {
 					corev1.ServiceExternalTrafficPolicyLocal
 			}, timeout, interval).Should(BeTrue())
 
-			Expect(svc.Spec.ExternalTrafficPolicy).Should(Equal(corev1.ServiceExternalTrafficPolicyType("")))
+			Expect(svc.Spec.ExternalTrafficPolicy).Should(Equal(corev1.ServiceExternalTrafficPolicy("")))
 		})
 
 		It("should handle session-affinity", func() {
@@ -587,8 +661,8 @@ func testManagedMode() {
 			ctrl.Log.Info("re-loading gateway with annotation: stunner.l7mp.io/disable-session-affinity=true")
 			createOrUpdateGateway(ctx, k8sClient, testGw, func(current *gwapiv1.Gateway) {
 				current.SetAnnotations(map[string]string{
-					opdefault.DisableSessionAffiffinityAnnotationKey: // newline
-					opdefault.DisableSessionAffiffinityAnnotationValue,
+					opdefault.DisableSessionAffinityAnnotationKey: // newline
+					opdefault.DisableSessionAffinityAnnotationValue,
 				})
 			})
 
@@ -619,7 +693,7 @@ func testManagedMode() {
 				})
 			})
 
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
 				if len(c.Listeners) != 2 || len(c.Clusters) != 1 {
 					return false
@@ -910,7 +984,7 @@ func testManagedMode() {
 			}, timeout, interval).Should(BeTrue())
 		})
 
-		It("should use also use a specific target port when requested in a Gateway annotation", func() {
+		It("should also use a specific target port when requested in a Gateway annotation", func() {
 			// set target port
 			targetPort := 12345
 			ann := fmt.Sprintf("{\"gateway-1-listener-udp\": %d, \"random-listener\": 321}", targetPort)
@@ -951,7 +1025,7 @@ func testManagedMode() {
 
 			// get the config: the targetport should be enforced!
 			ctrl.Log.Info("trying to load STUNner config")
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
 				if len(c.Listeners) == 2 && c.Listeners[1].Name == "testnamespace/gateway-1/gateway-1-listener-udp" &&
 					c.Listeners[1].Port == targetPort {
@@ -971,7 +1045,8 @@ func testManagedMode() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-random-udp"))
-			Expect(l.Protocol).Should(Equal("TURN-UDP"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(1))
 
 			l = conf.Listeners[1]
@@ -980,20 +1055,51 @@ func testManagedMode() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-udp"))
-			Expect(l.Protocol).Should(Equal("TURN-UDP"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(targetPort))
 		})
 
-		It("should install TLS cert/keys", func() {
-			ctrl.Log.Info("loading TLS Secret")
-			createOrUpdateSecret(ctx, k8sClient, testSecret, nil)
+		It("should follow the listener port with the target port once the annotation is gone", func() {
+			ctrl.Log.Info("re-loading gateway without the targetport annotation and a new port")
+			createOrUpdateGateway(ctx, k8sClient, testGw, func(current *gwapiv1.Gateway) {
+				current.SetAnnotations(map[string]string{})
+				current.Spec.Listeners = []gwapiv1.Listener{{
+					Name:     gwapiv1.SectionName("gateway-1-listener-random-udp"),
+					Port:     gwapiv1.PortNumber(1),
+					Protocol: gwapiv1.ProtocolType("TURN-UDP"),
+				}, {
+					Name:     gwapiv1.SectionName("gateway-1-listener-udp"),
+					Port:     gwapiv1.PortNumber(4),
+					Protocol: gwapiv1.ProtocolType("TURN-UDP"),
+				}}
+			})
+
+			lookupKey := store.GetNamespacedName(testGw)
+			svc := &corev1.Service{}
+			Eventually(func() bool {
+				if err := k8sClient.Get(ctx, lookupKey, svc); err != nil {
+					return false
+				}
+				return len(svc.Spec.Ports) == 2 && svc.Spec.Ports[1].Port == 4 &&
+					svc.Spec.Ports[1].TargetPort == intstr.FromInt(4)
+			}, timeout, interval).Should(BeTrue())
+		})
+
+		It("should report missing TLS secret refs", func() {
+			ctrl.Log.Info("ensuring TLS Secret is absent")
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, testSecret))).Should(Succeed())
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(testSecret), &corev1.Secret{})
+				return apierrors.IsNotFound(err)
+			}, timeout, interval).Should(BeTrue())
 
 			ctrl.Log.Info("re-loading gateway with TLS cert/key the 2nd listener")
 			createOrUpdateGateway(ctx, k8sClient, testGw, func(current *gwapiv1.Gateway) {
 				current.SetAnnotations(map[string]string{})
 				mode := gwapiv1.TLSModeTerminate
 				ns := gwapiv1.Namespace("testnamespace")
-				tls := gwapiv1.GatewayTLSConfig{
+				tls := gwapiv1.ListenerTLSConfig{
 					Mode: &mode,
 					CertificateRefs: []gwapiv1.SecretObjectReference{{
 						Namespace: &ns,
@@ -1017,15 +1123,92 @@ func testManagedMode() {
 				}}
 			})
 
+			gw := &gwapiv1.Gateway{}
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(testGw), gw)
+				if err != nil {
+					return false
+				}
+
+				for i := range gw.Status.Listeners {
+					if gw.Status.Listeners[i].Name != gwapiv1.SectionName("gateway-1-listener-dtls") {
+						continue
+					}
+
+					s := meta.FindStatusCondition(gw.Status.Listeners[i].Conditions,
+						string(gwapiv1.ListenerConditionResolvedRefs))
+					return s != nil && s.Status == metav1.ConditionFalse &&
+						s.Reason == string(gwapiv1.ListenerReasonInvalidCertificateRef)
+				}
+
+				return false
+			}, timeout, interval).Should(BeTrue())
+
 			ctrl.Log.Info("trying to load STUNner config")
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
+				if len(c.Listeners) != 2 || len(c.Clusters) != 1 {
+					return false
+				}
+
+				hasUDP, hasTCP := false, false
+				for i := range c.Listeners {
+					switch c.Listeners[i].Name {
+					case "testnamespace/gateway-1/gateway-1-listener-udp":
+						hasUDP = true
+					case "testnamespace/gateway-1/gateway-1-listener-tcp":
+						hasTCP = true
+					case "testnamespace/gateway-1/gateway-1-listener-dtls":
+						return false
+					}
+				}
+
+				if hasUDP && hasTCP {
+					conf = c
+					return true
+				}
+
+				return false
+			}), timeout, interval).Should(BeTrue())
+
+			Expect(conf.Listeners).To(HaveLen(2))
+
+			l := conf.Listeners[0]
+			if l.Name != "testnamespace/gateway-1/gateway-1-listener-udp" {
+				l = conf.Listeners[1]
+			}
+
+			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-udp"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
+			Expect(l.Port).Should(Equal(1))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(1))
+			Expect(serverOf(conf, l).Clusters[0]).Should(Equal("testnamespace/udproute-ok/udp"))
+
+			l = conf.Listeners[1]
+			if l.Name != "testnamespace/gateway-1/gateway-1-listener-tcp" {
+				l = conf.Listeners[0]
+			}
+
+			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-tcp"))
+			Expect(l.Protocol).Should(Equal("TCP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
+			Expect(l.Port).Should(Equal(2))
+			Expect(serverOf(conf, l).Clusters).Should(BeEmpty())
+		})
+
+		It("should install TLS cert/keys", func() {
+			ctrl.Log.Info("loading TLS Secret")
+			createOrUpdateSecret(ctx, k8sClient, testSecret, nil)
+
+			ctrl.Log.Info("trying to load STUNner config")
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
 				if len(c.Listeners) != 3 || len(c.Clusters) != 1 {
 					return false
 				}
 
 				// the UDP listener should have a valid public IP set on both listeners
-				if c.Listeners[1].Cert != "" && c.Listeners[1].Key != "" {
+				if tlsOf(c.Listeners[1]).Cert != "" && tlsOf(c.Listeners[1]).Key != "" {
 					conf = c
 					return true
 				}
@@ -1037,41 +1220,44 @@ func testManagedMode() {
 			l := conf.Listeners[0]
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-udp"))
-			Expect(l.Protocol).Should(Equal("TURN-UDP"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(1))
-			Expect(l.Routes).To(HaveLen(1))
-			Expect(l.Routes[0]).Should(Equal("testnamespace/udproute-ok"))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(1))
+			Expect(serverOf(conf, l).Clusters[0]).Should(Equal("testnamespace/udproute-ok/udp"))
 
 			l = conf.Listeners[1]
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-dtls"))
-			Expect(l.Protocol).Should(Equal("TURN-DTLS"))
+			Expect(l.Protocol).Should(Equal("DTLS"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(3))
-			Expect(l.Cert).Should(Equal(testutils.TestCert64))
-			Expect(l.Key).Should(Equal(testutils.TestKey64))
-			Expect(l.Routes).Should(BeEmpty())
+			Expect(tlsOf(l).Cert).Should(Equal(testutils.TestCert64))
+			Expect(tlsOf(l).Key).Should(Equal(testutils.TestKey64))
+			Expect(serverOf(conf, l).Clusters).Should(BeEmpty())
 
 			l = conf.Listeners[2]
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-tcp"))
-			Expect(l.Protocol).Should(Equal("TURN-TCP"))
+			Expect(l.Protocol).Should(Equal("TCP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(2))
-			Expect(l.Routes).Should(BeEmpty())
+			Expect(serverOf(conf, l).Clusters).Should(BeEmpty())
 		})
 
 		It("should update TLS cert when Secret changes", func() {
 			ctrl.Log.Info("re-loading TLS Secret")
 			createOrUpdateSecret(ctx, k8sClient, testSecret, func(current *corev1.Secret) {
-				current.Data["tls.crt"] = []byte("newcert")
+				current.Data["tls.crt"] = []byte(newCertPEM)
 			})
 
 			ctrl.Log.Info("trying to load STUNner config")
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
 				if len(c.Listeners) != 3 || len(c.Clusters) != 1 {
 					return false
 				}
 
 				// the UDP listener should have a valid public IP set on both listeners
-				if c.Listeners[1].Cert == newCert64 {
+				if tlsOf(c.Listeners[1]).Cert == newCert64 {
 					conf = c
 					return true
 				}
@@ -1082,11 +1268,12 @@ func testManagedMode() {
 			Expect(conf.Listeners).To(HaveLen(3))
 			l := conf.Listeners[1]
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-dtls"))
-			Expect(l.Protocol).Should(Equal("TURN-DTLS"))
+			Expect(l.Protocol).Should(Equal("DTLS"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(3))
-			Expect(l.Cert).Should(Equal(newCert64))
-			Expect(l.Key).Should(Equal(testutils.TestKey64))
-			Expect(l.Routes).Should(BeEmpty())
+			Expect(tlsOf(l).Cert).Should(Equal(newCert64))
+			Expect(tlsOf(l).Key).Should(Equal(testutils.TestKey64))
+			Expect(serverOf(conf, l).Clusters).Should(BeEmpty())
 		})
 
 		It("should create a Deployment for the Gateway", func() {
@@ -1182,6 +1369,58 @@ func testManagedMode() {
 			Expect(podSpec.Affinity).To(BeNil())
 		})
 
+		It("should not propagate ecosystem ownership labels to the Deployment", func() {
+			lookupKey := store.GetNamespacedName(testGw)
+
+			// add applyset and Helm ownership labels to the Gateway; both are
+			// in the default LabelFilter (see issue #70). Spec must also be
+			// touched to trigger the controller: metadata-only Gateway
+			// updates are filtered out by the controller's predicate.
+			createOrUpdateGateway(ctx, k8sClient, testGw, func(current *gwapiv1.Gateway) {
+				ls := current.GetLabels()
+				if ls == nil {
+					ls = map[string]string{}
+				}
+				ls["applyset.kubernetes.io/part-of"] = "applyset-main"
+				ls["app.kubernetes.io/managed-by"] = "Helm"
+				ls["keep-me"] = "yes" // not in the filter, must still propagate
+				current.SetLabels(ls)
+				current.Spec.Infrastructure = &gwapiv1.GatewayInfrastructure{
+					Labels: map[gwapiv1.LabelKey]gwapiv1.LabelValue{
+						"filter-test-trigger": "on",
+					},
+				}
+			})
+
+			deploy := &appv1.Deployment{}
+			Eventually(func() map[string]string {
+				if err := k8sClient.Get(ctx, lookupKey, deploy); err != nil {
+					return nil
+				}
+				return deploy.GetLabels()
+			}, timeout, interval).Should(SatisfyAll(
+				HaveKeyWithValue("keep-me", "yes"),
+				Not(HaveKey("applyset.kubernetes.io/part-of")),
+				Not(HaveKey("app.kubernetes.io/managed-by")),
+				HaveKeyWithValue(opdefault.OwnedByLabelKey, opdefault.OwnedByLabelValue),
+			), "deployment labels: filtered keys stripped, non-filtered key propagated, stunner ownership preserved")
+
+			// clean up so following tests see the original Gateway label set;
+			// touch Spec again to trigger a reconcile
+			createOrUpdateGateway(ctx, k8sClient, testGw, func(current *gwapiv1.Gateway) {
+				ls := current.GetLabels()
+				delete(ls, "applyset.kubernetes.io/part-of")
+				delete(ls, "app.kubernetes.io/managed-by")
+				delete(ls, "keep-me")
+				current.SetLabels(ls)
+				current.Spec.Infrastructure = &gwapiv1.GatewayInfrastructure{
+					Labels: map[gwapiv1.LabelKey]gwapiv1.LabelValue{
+						"filter-test-trigger": "off",
+					},
+				}
+			})
+		})
+
 		It("should clean up lingering dataplane resources", func() {
 			lookupKey := store.GetNamespacedName(testGw)
 			ds := &appv1.DaemonSet{}
@@ -1208,7 +1447,7 @@ func testManagedMode() {
 
 				current.Spec.HostNetwork = false
 				current.Spec.DisableHealthCheck = true
-				current.Spec.EnableMetricsEnpoint = true
+				current.Spec.EnableMetricsEndpoint = true
 
 				current.Spec.Labels = map[string]string{"dummy-label-key": "dummy-value",
 					"app": "conflicted-value"}
@@ -1220,7 +1459,7 @@ func testManagedMode() {
 			Expect(err).Should(Succeed())
 
 			ctrl.Log.Info("trying to load STUNner config")
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				if c.Admin.MetricsEndpoint != "" &&
 					(c.Admin.HealthCheckEndpoint == nil || *c.Admin.HealthCheckEndpoint == "") {
 					conf = c
@@ -1233,14 +1472,12 @@ func testManagedMode() {
 			Expect(conf.Admin.MetricsEndpoint).To(Equal(opdefault.DefaultMetricsEndpoint))
 			Expect(conf.Admin.HealthCheckEndpoint == nil || *conf.Admin.HealthCheckEndpoint == "").To(BeTrue())
 
-			Expect(conf.Listeners).To(HaveLen(3))
+			Expect(conf.Listeners).To(HaveLen(2))
 			l := conf.Listeners[1]
-			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-dtls"))
-			Expect(l.Protocol).Should(Equal("TURN-DTLS"))
-			Expect(l.Port).Should(Equal(3))
-			Expect(l.Cert).Should(Equal(newCert64))
-			Expect(l.Key).Should(Equal(testutils.TestKey64))
-			Expect(l.Routes).Should(BeEmpty())
+			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-tcp"))
+			Expect(l.Protocol).Should(Equal("TCP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
+			Expect(l.Port).Should(Equal(2))
 		})
 
 		It("should update the Deployment after the Dataplane changed", func() {
@@ -1322,7 +1559,7 @@ func testManagedMode() {
 			Expect(container.ImagePullPolicy).Should(Equal(corev1.PullAlways))
 			Expect(container.Ports).To(HaveLen(1))
 			Expect(container.Ports[0].Name).Should(Equal(opdefault.DefaultMetricsPortName))
-			Expect(container.Ports[0].ContainerPort).Should(Equal(int32(stnrv1.DefaultMetricsPort)))
+			Expect(container.Ports[0].ContainerPort).Should(Equal(int32(stnrapiv2.DefaultMetricsPort)))
 			Expect(container.Ports[0].Protocol).Should(Equal(corev1.ProtocolTCP))
 
 			// remainder
@@ -1388,7 +1625,7 @@ func testManagedMode() {
 			createOrUpdateGateway(ctx, k8sClient, testGw, func(current *gwapiv1.Gateway) {
 				mode := gwapiv1.TLSModeTerminate
 				ns := gwapiv1.Namespace("testnamespace")
-				tls := gwapiv1.GatewayTLSConfig{
+				tls := gwapiv1.ListenerTLSConfig{
 					Mode: &mode,
 					CertificateRefs: []gwapiv1.SecretObjectReference{{
 						Namespace: &ns,
@@ -1432,9 +1669,9 @@ func testManagedMode() {
 			})
 
 			ctrl.Log.Info("trying to load STUNner config")
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				if len(c.Clusters) == 1 && contains(c.Clusters[0].Endpoints, "10.11.12.13") &&
-					len(c.Listeners) == 2 && len(c.Listeners[0].Routes) == 1 && len(c.Listeners[1].Routes) == 1 {
+					len(c.Listeners) == 2 && len(serverOf(c, c.Listeners[0]).Clusters) == 1 && len(serverOf(c, c.Listeners[1]).Clusters) == 1 {
 					conf = c
 					return true
 				}
@@ -1452,10 +1689,11 @@ func testManagedMode() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-udp"))
-			Expect(l.Protocol).Should(Equal("TURN-UDP"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(1))
-			Expect(l.Routes).To(HaveLen(1))
-			Expect(l.Routes[0]).Should(Equal("testnamespace/udproute-ok"))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(1))
+			Expect(serverOf(conf, l).Clusters[0]).Should(Equal("testnamespace/udproute-ok/udp"))
 
 			l = conf.Listeners[1]
 			if l.Name != "testnamespace/gateway-1/gateway-1-listener-dtls" {
@@ -1463,27 +1701,28 @@ func testManagedMode() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-dtls"))
-			Expect(l.Protocol).Should(Equal("TURN-DTLS"))
+			Expect(l.Protocol).Should(Equal("DTLS"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(2))
-			Expect(l.Routes).To(HaveLen(1))
-			Expect(l.Key).NotTo(Equal(""))
-			Expect(l.Cert).NotTo(Equal(""))
-			Expect(l.Routes[0]).Should(Equal("testnamespace/udproute-ok"))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(1))
+			Expect(tlsOf(l).Key).NotTo(Equal(""))
+			Expect(tlsOf(l).Cert).NotTo(Equal(""))
+			Expect(serverOf(conf, l).Clusters[0]).Should(Equal("testnamespace/udproute-ok/udp"))
 
 			Expect(conf.Clusters).To(HaveLen(1))
 
 			c := conf.Clusters[0]
 
-			Expect(c.Name).Should(Equal("testnamespace/udproute-ok"))
+			Expect(c.Name).Should(Equal("testnamespace/udproute-ok/udp"))
 			Expect(c.Type).Should(Equal("STATIC"))
-			Expect(c.Endpoints).To(HaveLen(8))
+			Expect(c.Endpoints).To(HaveLen(5))
 			Expect(c.Endpoints).Should(ContainElement("10.11.12.13"))
 			Expect(c.Endpoints).Should(ContainElement("10.11.12.14"))
 			Expect(c.Endpoints).Should(ContainElement("10.11.12.15"))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.4"))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.5"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.6"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.7"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.6"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.7"))
 		})
 
 		It("should set the status correctly", func() {
@@ -1621,7 +1860,7 @@ func testManagedMode() {
 			createOrUpdateStaticService(ctx, k8sClient, updatedStaticSvc, nil)
 
 			ctrl.Log.Info("trying to load STUNner config")
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				if len(c.Clusters) == 1 && contains(c.Clusters[0].Endpoints, "10.11.12.16") {
 					conf = c
 					return true
@@ -1640,10 +1879,11 @@ func testManagedMode() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-udp"))
-			Expect(l.Protocol).Should(Equal("TURN-UDP"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(1))
-			Expect(l.Routes).To(HaveLen(1))
-			Expect(l.Routes[0]).Should(Equal("testnamespace/udproute-ok"))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(1))
+			Expect(serverOf(conf, l).Clusters[0]).Should(Equal("testnamespace/udproute-ok/udp"))
 
 			l = conf.Listeners[1]
 			if l.Name != "testnamespace/gateway-1/gateway-1-listener-dtls" {
@@ -1651,35 +1891,36 @@ func testManagedMode() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-dtls"))
-			Expect(l.Protocol).Should(Equal("TURN-DTLS"))
+			Expect(l.Protocol).Should(Equal("DTLS"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(2))
-			Expect(l.Routes).To(HaveLen(1))
-			Expect(l.Key).NotTo(Equal(""))
-			Expect(l.Cert).NotTo(Equal(""))
-			Expect(l.Routes[0]).Should(Equal("testnamespace/udproute-ok"))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(1))
+			Expect(tlsOf(l).Key).NotTo(Equal(""))
+			Expect(tlsOf(l).Cert).NotTo(Equal(""))
+			Expect(serverOf(conf, l).Clusters[0]).Should(Equal("testnamespace/udproute-ok/udp"))
 
 			Expect(conf.Clusters).To(HaveLen(1))
 
 			c := conf.Clusters[0]
 
-			Expect(c.Name).Should(Equal("testnamespace/udproute-ok"))
+			Expect(c.Name).Should(Equal("testnamespace/udproute-ok/udp"))
 			Expect(c.Type).Should(Equal("STATIC"))
-			Expect(c.Endpoints).To(HaveLen(8))
+			Expect(c.Endpoints).To(HaveLen(5))
 			Expect(c.Endpoints).Should(ContainElement("10.11.12.13"))
 			Expect(c.Endpoints).Should(ContainElement("10.11.12.14"))
 			Expect(c.Endpoints).Should(ContainElement("10.11.12.16"))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.4"))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.5"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.6"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.7"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.6"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.7"))
 		})
 
-		It("should survive converting the route to v1a2 route", func() {
+		It("should survive converting the route to a Gateway API v1 route", func() {
 			ctrl.Log.Info("reseting gateway")
 			createOrUpdateGateway(ctx, k8sClient, testGw, func(current *gwapiv1.Gateway) {
 				mode := gwapiv1.TLSModeTerminate
 				ns := gwapiv1.Namespace("testnamespace")
-				tls := gwapiv1.GatewayTLSConfig{
+				tls := gwapiv1.ListenerTLSConfig{
 					Mode: &mode,
 					CertificateRefs: []gwapiv1.SecretObjectReference{{
 						Namespace: &ns,
@@ -1703,13 +1944,13 @@ func testManagedMode() {
 			ctrl.Log.Info("deleting stunnerv1 UDPRoute")
 			Expect(k8sClient.Delete(ctx, testUDPRoute)).Should(Succeed())
 
-			ctrl.Log.Info("adding v1alpha2 UDPRoute")
-			Expect(k8sClient.Create(ctx, testUDPRouteV1A2)).Should(Succeed())
+			ctrl.Log.Info("adding Gateway API v1 UDPRoute")
+			Expect(k8sClient.Create(ctx, testUDPRouteGwAPI)).Should(Succeed())
 
 			ctrl.Log.Info("trying to load STUNner config")
-			Eventually(checkConfig(ch, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch, func(c *stnrapiv2.StunnerConfig) bool {
 				if len(c.Listeners) == 2 &&
-					(len(c.Listeners[0].Routes) == 1 || len(c.Listeners[1].Routes) == 1) &&
+					(len(serverOf(c, c.Listeners[0]).Clusters) == 1 || len(serverOf(c, c.Listeners[1]).Clusters) == 1) &&
 					len(c.Clusters) == 1 &&
 					!contains(c.Clusters[0].Endpoints, "10.11.12.13") {
 					conf = c
@@ -1726,29 +1967,32 @@ func testManagedMode() {
 				l = conf.Listeners[1]
 			}
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-udp"))
-			Expect(l.Protocol).Should(Equal("TURN-UDP"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(1))
-			Expect(l.Routes).To(HaveLen(1))
-			Expect(l.Routes[0]).Should(Equal("testnamespace/udproute-ok"))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(1))
+			Expect(serverOf(conf, l).Clusters[0]).Should(Equal("testnamespace/udproute-ok/udp"))
 
 			l = conf.Listeners[1]
 			if l.Name != "testnamespace/gateway-1/gateway-1-listener-dtls" {
 				l = conf.Listeners[0]
 			}
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-dtls"))
-			Expect(l.Protocol).Should(Equal("TURN-DTLS"))
+			Expect(l.Protocol).Should(Equal("DTLS"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(2))
-			Expect(l.Routes).To(HaveLen(0))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(0))
 
+			// the endpoints at the mandatory backend port of the Gateway API route
 			Expect(conf.Clusters).To(HaveLen(1))
 			c := conf.Clusters[0]
-			Expect(c.Name).Should(Equal("testnamespace/udproute-ok"))
+			Expect(c.Name).Should(Equal("testnamespace/udproute-ok/udp"))
 			Expect(c.Type).Should(Equal("STATIC"))
-			Expect(c.Endpoints).To(HaveLen(5))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.4"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.5"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.6"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.7"))
+			Expect(c.Endpoints).To(HaveLen(2))
+			Expect(c.Endpoints).Should(ContainElement("1.2.3.4:1"))
+			Expect(c.Endpoints).Should(ContainElement("1.2.3.5:1"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.6:1"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.7:1"))
 
 			gc := &gwapiv1.GatewayClass{}
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&testutils.TestGwClass),
@@ -1844,19 +2088,19 @@ func testManagedMode() {
 			Expect(s.Status).Should(Equal(metav1.ConditionFalse))
 			Expect(s.Reason).Should(Equal(string(gwapiv1.ListenerReasonNoConflicts)))
 
-			roV1A2 := &gwapiv1a2.UDPRoute{}
+			roGwAPI := &gwapiv1.UDPRoute{}
 			Eventually(func() bool {
-				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&testutils.TestUDPRoute), roV1A2)
-				if err != nil || len(roV1A2.Status.Parents) != 1 {
+				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&testutils.TestUDPRoute), roGwAPI)
+				if err != nil || len(roGwAPI.Status.Parents) != 1 {
 					return false
 				}
-				s := meta.FindStatusCondition(roV1A2.Status.Parents[0].Conditions,
+				s := meta.FindStatusCondition(roGwAPI.Status.Parents[0].Conditions,
 					string(gwapiv1.RouteConditionAccepted))
 				return s != nil && s.Status == metav1.ConditionTrue
 			}, timeout, interval).Should(BeTrue())
 
-			Expect(roV1A2.Status.Parents).To(HaveLen(1))
-			ps := roV1A2.Status.Parents[0]
+			Expect(roGwAPI.Status.Parents).To(HaveLen(1))
+			ps := roGwAPI.Status.Parents[0]
 			Expect(ps.ParentRef.Group).To(HaveValue(Equal(gwapiv1.Group("gateway.networking.k8s.io"))))
 			Expect(ps.ParentRef.Kind).To(HaveValue(Equal(gwapiv1.Kind("Gateway"))))
 			Expect(ps.ParentRef.Namespace).To(BeNil())
@@ -1879,12 +2123,12 @@ func testManagedMode() {
 			Expect(s.Status).Should(Equal(metav1.ConditionTrue))
 		})
 
-		It("should survive masking the v1a2 route with a stunner.v1 route", func() {
+		It("should survive masking the Gateway API v1 route with a stunner.v1 route", func() {
 			ctrl.Log.Info("reseting gateway")
 			createOrUpdateGateway(ctx, k8sClient, testGw, func(current *gwapiv1.Gateway) {
 				mode := gwapiv1.TLSModeTerminate
 				ns := gwapiv1.Namespace("testnamespace")
-				tls := gwapiv1.GatewayTLSConfig{
+				tls := gwapiv1.ListenerTLSConfig{
 					Mode: &mode,
 					CertificateRefs: []gwapiv1.SecretObjectReference{{
 						Namespace: &ns,
@@ -1908,15 +2152,15 @@ func testManagedMode() {
 			ctrl.Log.Info("loading UDPRoute")
 			createOrUpdateUDPRoute(ctx, k8sClient, testUDPRoute, nil)
 
-			// wait until v1a2 route gets invalidated
+			// wait until the Gateway API route gets invalidated
 			Eventually(func() bool {
-				roV1A2 := &gwapiv1a2.UDPRoute{}
-				err := k8sClient.Get(ctx, store.GetNamespacedName(testUDPRouteV1A2), roV1A2)
+				roGwAPI := &gwapiv1.UDPRoute{}
+				err := k8sClient.Get(ctx, store.GetNamespacedName(testUDPRouteGwAPI), roGwAPI)
 				if err != nil {
 					return false
 				}
 
-				for _, s := range roV1A2.Status.Parents {
+				for _, s := range roGwAPI.Status.Parents {
 					cond := meta.FindStatusCondition(s.Conditions,
 						string(gwapiv1.RouteConditionAccepted))
 					if cond != nil {
@@ -1932,14 +2176,14 @@ func testManagedMode() {
 			ctrl.Log.Info("trying to load STUNner config")
 			Eventually(func() bool {
 				// there is a good chance we won't get an update so we load the new config
-				cl, err := cdsclient.New(cdsServerAddr, "testnamespace/gateway-1", "",
+				cl, err := cdsclient.New(cdsServerAddr, "testnamespace/gateway-1", nil,
 					logger.NewLoggerFactory(stunnerLogLevel))
 				Expect(err).Should(Succeed())
 
 				c, err := cl.Load()
 				Expect(err).Should(Succeed())
 
-				if len(c.Listeners) == 2 && (len(c.Listeners[0].Routes) == 1 || len(c.Listeners[1].Routes) == 0) &&
+				if len(c.Listeners) == 2 && (len(serverOf(c, c.Listeners[0]).Clusters) == 1 || len(serverOf(c, c.Listeners[1]).Clusters) == 0) &&
 					len(c.Clusters) == 1 {
 					conf = c
 					return true
@@ -1955,29 +2199,31 @@ func testManagedMode() {
 				l = conf.Listeners[1]
 			}
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-udp"))
-			Expect(l.Protocol).Should(Equal("TURN-UDP"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(1))
-			Expect(l.Routes).To(HaveLen(1))
-			Expect(l.Routes[0]).Should(Equal("testnamespace/udproute-ok"))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(1))
+			Expect(serverOf(conf, l).Clusters[0]).Should(Equal("testnamespace/udproute-ok/udp"))
 
 			l = conf.Listeners[1]
 			if l.Name != "testnamespace/gateway-1/gateway-1-listener-dtls" {
 				l = conf.Listeners[0]
 			}
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-dtls"))
-			Expect(l.Protocol).Should(Equal("TURN-DTLS"))
+			Expect(l.Protocol).Should(Equal("DTLS"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(2))
-			Expect(l.Routes).To(HaveLen(0))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(0))
 
 			Expect(conf.Clusters).To(HaveLen(1))
 			c := conf.Clusters[0]
-			Expect(c.Name).Should(Equal("testnamespace/udproute-ok"))
+			Expect(c.Name).Should(Equal("testnamespace/udproute-ok/udp"))
 			Expect(c.Type).Should(Equal("STATIC"))
-			Expect(c.Endpoints).To(HaveLen(5))
+			Expect(c.Endpoints).To(HaveLen(2))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.4"))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.5"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.6"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.7"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.6"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.7"))
 
 			gc := &gwapiv1.GatewayClass{}
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&testutils.TestGwClass),
@@ -2096,12 +2342,12 @@ func testManagedMode() {
 				Equal(string(gwapiv1.RouteConditionResolvedRefs)))
 			Expect(s.Status).Should(Equal(metav1.ConditionTrue))
 
-			roV1A2 := &gwapiv1a2.UDPRoute{}
+			roGwAPI := &gwapiv1.UDPRoute{}
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&testutils.TestUDPRoute),
-				roV1A2)).Should(Succeed())
+				roGwAPI)).Should(Succeed())
 
-			Expect(roV1A2.Status.Parents).To(HaveLen(1))
-			ps = roV1A2.Status.Parents[0]
+			Expect(roGwAPI.Status.Parents).To(HaveLen(1))
+			ps = roGwAPI.Status.Parents[0]
 			Expect(ps.ParentRef.Group).To(HaveValue(Equal(gwapiv1.Group("gateway.networking.k8s.io"))))
 			Expect(ps.ParentRef.Kind).To(HaveValue(Equal(gwapiv1.Kind("Gateway"))))
 			Expect(ps.ParentRef.Namespace).To(BeNil())
@@ -2124,8 +2370,8 @@ func testManagedMode() {
 				Equal(string(gwapiv1.RouteConditionResolvedRefs)))
 			Expect(s.Status).Should(Equal(metav1.ConditionTrue))
 
-			ctrl.Log.Info("deleting v1a2 UDPRoute")
-			Expect(k8sClient.Delete(ctx, testUDPRouteV1A2)).Should(Succeed())
+			ctrl.Log.Info("deleting Gateway API v1 UDPRoute")
+			Expect(k8sClient.Delete(ctx, testUDPRouteGwAPI)).Should(Succeed())
 		})
 
 		It("should stabilize", func() {
@@ -2135,36 +2381,33 @@ func testManagedMode() {
 
 	// MULTI-GATEWAY
 	Context("When creating 2 Gateways", Ordered, Label("managed"), func() {
-		conf := &stnrv1.StunnerConfig{}
+		conf := &stnrapiv2.StunnerConfig{}
 		var clientCtx context.Context
 		var clientCancel context.CancelFunc
-		var ch1, ch2 chan *stnrv1.StunnerConfig
+		var ch1, ch2 chan *stnrapiv2.StunnerConfig
 		var cdsClient1, cdsClient2 cdsclient.Client
 
 		BeforeAll(func() {
-			// switch EDS on
-			config.EnableEndpointDiscovery = true
 			config.EnableRelayToClusterIP = true
 
 			clientCtx, clientCancel = context.WithCancel(context.Background())
-			ch1 = make(chan *stnrv1.StunnerConfig, 128)
-			ch2 = make(chan *stnrv1.StunnerConfig, 128)
+			ch1 = make(chan *stnrapiv2.StunnerConfig, 128)
+			ch2 = make(chan *stnrapiv2.StunnerConfig, 128)
 			var err error
 			logger := logger.NewLoggerFactory(stunnerLogLevel)
-			cdsClient1, err = cdsclient.New(cdsServerAddr, "testnamespace/gateway-1", "", logger)
+			cdsClient1, err = cdsclient.New(cdsServerAddr, "testnamespace/gateway-1", nil, logger)
 			Expect(err).Should(Succeed())
 			Expect(cdsClient1.Watch(clientCtx, ch1, false)).Should(Succeed())
-			cdsClient2, err = cdsclient.New(cdsServerAddr, "testnamespace/gateway-2", "", logger)
+			cdsClient2, err = cdsclient.New(cdsServerAddr, "testnamespace/gateway-2", nil, logger)
 			Expect(err).Should(Succeed())
 			Expect(cdsClient2.Watch(clientCtx, ch2, false)).Should(Succeed())
 		})
 
 		AfterAll(func() {
-			config.EnableEndpointDiscovery = opdefault.DefaultEnableEndpointDiscovery
 			config.EnableRelayToClusterIP = opdefault.DefaultEnableRelayToClusterIP
 			clientCancel()
-			close(ch1)
-			close(ch2)
+			// do not close the channels: the watcher may deliver an in-flight config after the
+			// cancel and would panic on a closed channel
 		})
 
 		It("should survive loading all resources", func() {
@@ -2205,9 +2448,9 @@ func testManagedMode() {
 
 		It("should render a STUNner config for Gateway 1", func() {
 			ctrl.Log.Info("trying to Get STUNner configmap", "resource", "testnamespace/gateway-1")
-			Eventually(checkConfig(ch1, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch1, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
-				if len(c.Listeners) == 2 && len(c.Listeners[1].Routes) == 0 && len(c.Clusters) == 1 {
+				if len(c.Listeners) == 2 && len(serverOf(c, c.Listeners[1]).Clusters) == 0 && len(c.Clusters) == 1 {
 					conf = c
 					return true
 				}
@@ -2223,10 +2466,11 @@ func testManagedMode() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-udp"))
-			Expect(l.Protocol).Should(Equal("TURN-UDP"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(1))
-			Expect(l.Routes).To(HaveLen(1))
-			Expect(l.Routes[0]).Should(Equal("testnamespace/udproute-ok"))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(1))
+			Expect(serverOf(conf, l).Clusters[0]).Should(Equal("testnamespace/udproute-ok/udp"))
 
 			l = conf.Listeners[1]
 			if l.Name != "testnamespace/gateway-1/gateway-1-listener-dtls" {
@@ -2234,28 +2478,29 @@ func testManagedMode() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-dtls"))
-			Expect(l.Protocol).Should(Equal("TURN-DTLS"))
+			Expect(l.Protocol).Should(Equal("DTLS"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(2))
-			Expect(l.Routes).Should(BeEmpty())
+			Expect(serverOf(conf, l).Clusters).Should(BeEmpty())
 
 			Expect(conf.Clusters).To(HaveLen(1))
 
 			c := conf.Clusters[0]
 
-			Expect(c.Name).Should(Equal("testnamespace/udproute-ok"))
+			Expect(c.Name).Should(Equal("testnamespace/udproute-ok/udp"))
 			Expect(c.Type).Should(Equal("STATIC"))
-			Expect(c.Endpoints).To(HaveLen(5))
+			Expect(c.Endpoints).To(HaveLen(2))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.4"))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.5"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.6"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.7"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.6"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.7"))
 		})
 
 		It("should render a STUNner config for Gateway 2", func() {
 			ctrl.Log.Info("trying to Get STUNner configmap", "resource", "testnamespace/gateway-2")
-			Eventually(checkConfig(ch2, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch2, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
-				if len(c.Listeners) == 1 && len(c.Listeners[0].Routes) == 1 && len(c.Clusters) == 1 {
+				if len(c.Listeners) == 1 && len(serverOf(c, c.Listeners[0]).Clusters) == 1 && len(c.Clusters) == 1 {
 					conf = c
 					return true
 				}
@@ -2266,20 +2511,21 @@ func testManagedMode() {
 
 			l := conf.Listeners[0]
 			Expect(l.Name).Should(Equal("testnamespace/gateway-2/gateway-2-listener-udp"))
-			Expect(l.Protocol).Should(Equal("TURN-UDP"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(10))
-			Expect(l.Routes).To(HaveLen(1))
-			Expect(l.Routes[0]).Should(Equal("testnamespace/udproute-ok"))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(1))
+			Expect(serverOf(conf, l).Clusters[0]).Should(Equal("testnamespace/udproute-ok/udp"))
 
 			Expect(conf.Clusters).To(HaveLen(1))
 			c := conf.Clusters[0]
-			Expect(c.Name).Should(Equal("testnamespace/udproute-ok"))
+			Expect(c.Name).Should(Equal("testnamespace/udproute-ok/udp"))
 			Expect(c.Type).Should(Equal("STATIC"))
-			Expect(c.Endpoints).To(HaveLen(5))
+			Expect(c.Endpoints).To(HaveLen(2))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.4"))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.5"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.6"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.7"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.6"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.7"))
 		})
 
 		It("should set the GatewayClass status", func() {
@@ -2894,36 +3140,33 @@ func testManagedMode() {
 
 	// MULTI-GATEWAYCLASS
 	Context("When creating 2 GatewayClasses and Gateways", Ordered, Label("managed"), func() {
-		conf := &stnrv1.StunnerConfig{}
+		conf := &stnrapiv2.StunnerConfig{}
 		var clientCtx context.Context
 		var clientCancel context.CancelFunc
-		var ch1, ch2 chan *stnrv1.StunnerConfig
+		var ch1, ch2 chan *stnrapiv2.StunnerConfig
 		var cdsClient1, cdsClient2 cdsclient.Client
 
 		BeforeAll(func() {
-			// switch EDS on
-			config.EnableEndpointDiscovery = true
 			config.EnableRelayToClusterIP = true
 
 			clientCtx, clientCancel = context.WithCancel(context.Background())
-			ch1 = make(chan *stnrv1.StunnerConfig, 128)
-			ch2 = make(chan *stnrv1.StunnerConfig, 128)
+			ch1 = make(chan *stnrapiv2.StunnerConfig, 128)
+			ch2 = make(chan *stnrapiv2.StunnerConfig, 128)
 			var err error
 			logger := logger.NewLoggerFactory(stunnerLogLevel)
-			cdsClient1, err = cdsclient.New(cdsServerAddr, "testnamespace/gateway-1", "", logger)
+			cdsClient1, err = cdsclient.New(cdsServerAddr, "testnamespace/gateway-1", nil, logger)
 			Expect(err).Should(Succeed())
 			Expect(cdsClient1.Watch(clientCtx, ch1, false)).Should(Succeed())
-			cdsClient2, err = cdsclient.New(cdsServerAddr, "testnamespace/gateway-2", "", logger)
+			cdsClient2, err = cdsclient.New(cdsServerAddr, "testnamespace/gateway-2", nil, logger)
 			Expect(err).Should(Succeed())
 			Expect(cdsClient2.Watch(clientCtx, ch2, false)).Should(Succeed())
 		})
 
 		AfterAll(func() {
-			config.EnableEndpointDiscovery = opdefault.DefaultEnableEndpointDiscovery
 			config.EnableRelayToClusterIP = opdefault.DefaultEnableRelayToClusterIP
 			clientCancel()
-			close(ch1)
-			close(ch2)
+			// do not close the channels: the watcher may deliver an in-flight config after the
+			// cancel and would panic on a closed channel
 		})
 
 		It("should survive loading all resources", func() {
@@ -2986,7 +3229,7 @@ func testManagedMode() {
 				gw2.Spec.Listeners = []gwapiv1.Listener{{
 					Name:     gwapiv1.SectionName("gateway-2-listener-udp"),
 					Port:     gwapiv1.PortNumber(10),
-					Protocol: gwapiv1.ProtocolType("UDP"),
+					Protocol: gwapiv1.ProtocolType("TURN-UDP"),
 				}}
 				return nil
 			})
@@ -3009,9 +3252,9 @@ func testManagedMode() {
 
 		It("should render a STUNner config for Gateway 1", func() {
 			ctrl.Log.Info("trying to Get STUNner configmap", "resource", "testnamespace/gateway-1")
-			Eventually(checkConfig(ch1, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch1, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
-				if len(c.Listeners) == 2 && len(c.Listeners[1].Routes) == 0 && len(c.Clusters) == 1 {
+				if len(c.Listeners) == 2 && len(serverOf(c, c.Listeners[1]).Clusters) == 0 && len(c.Clusters) == 1 {
 					conf = c
 					return true
 				}
@@ -3027,10 +3270,11 @@ func testManagedMode() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-udp"))
-			Expect(l.Protocol).Should(Equal("TURN-UDP"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(1))
-			Expect(l.Routes).To(HaveLen(1))
-			Expect(l.Routes[0]).Should(Equal("testnamespace/udproute-ok"))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(1))
+			Expect(serverOf(conf, l).Clusters[0]).Should(Equal("testnamespace/udproute-ok/udp"))
 
 			l = conf.Listeners[1]
 			if l.Name != "testnamespace/gateway-1/gateway-1-listener-dtls" {
@@ -3038,26 +3282,27 @@ func testManagedMode() {
 			}
 
 			Expect(l.Name).Should(Equal("testnamespace/gateway-1/gateway-1-listener-dtls"))
-			Expect(l.Protocol).Should(Equal("TURN-DTLS"))
+			Expect(l.Protocol).Should(Equal("DTLS"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(2))
-			Expect(l.Routes).Should(BeEmpty())
+			Expect(serverOf(conf, l).Clusters).Should(BeEmpty())
 
 			Expect(conf.Clusters).To(HaveLen(1))
 
 			c := conf.Clusters[0]
 
-			Expect(c.Name).Should(Equal("testnamespace/udproute-ok"))
+			Expect(c.Name).Should(Equal("testnamespace/udproute-ok/udp"))
 			Expect(c.Type).Should(Equal("STATIC"))
-			Expect(c.Endpoints).To(HaveLen(5))
+			Expect(c.Endpoints).To(HaveLen(2))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.4"))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.5"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.6"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.7"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.6"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.7"))
 		})
 
 		It("should render a STUNner config for Gateway 2", func() {
 			ctrl.Log.Info("trying to Get STUNner configmap", "resource", "testnamespace/gateway-2")
-			Eventually(checkConfig(ch2, func(c *stnrv1.StunnerConfig) bool {
+			Eventually(checkConfig(ch2, func(c *stnrapiv2.StunnerConfig) bool {
 				// conf should have valid listener confs
 				if len(c.Listeners) == 1 && len(c.Clusters) == 1 {
 					conf = c
@@ -3070,20 +3315,21 @@ func testManagedMode() {
 
 			l := conf.Listeners[0]
 			Expect(l.Name).Should(Equal("testnamespace/gateway-2/gateway-2-listener-udp"))
-			Expect(l.Protocol).Should(Equal("TURN-UDP"))
+			Expect(l.Protocol).Should(Equal("UDP"))
+			Expect(serverOf(conf, l).Type).Should(Equal("TURN"))
 			Expect(l.Port).Should(Equal(10))
-			Expect(l.Routes).To(HaveLen(1))
-			Expect(l.Routes[0]).Should(Equal("testnamespace/udproute-ok"))
+			Expect(serverOf(conf, l).Clusters).To(HaveLen(1))
+			Expect(serverOf(conf, l).Clusters[0]).Should(Equal("testnamespace/udproute-ok/udp"))
 
 			Expect(conf.Clusters).To(HaveLen(1))
 			c := conf.Clusters[0]
-			Expect(c.Name).Should(Equal("testnamespace/udproute-ok"))
+			Expect(c.Name).Should(Equal("testnamespace/udproute-ok/udp"))
 			Expect(c.Type).Should(Equal("STATIC"))
-			Expect(c.Endpoints).To(HaveLen(5))
+			Expect(c.Endpoints).To(HaveLen(2))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.4"))
 			Expect(c.Endpoints).Should(ContainElement("1.2.3.5"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.6"))
-			Expect(c.Endpoints).Should(ContainElement("1.2.3.7"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.6"))
+			Expect(c.Endpoints).ShouldNot(ContainElement("1.2.3.7"))
 		})
 
 		It("should set the status of GatewayClass 1", func() {
@@ -3525,7 +3771,7 @@ func testManagedMode() {
 			op.Stabilize()
 		})
 
-		It("should retain Deployment labels/annotations and propagate Gateway label/annotation updates to the Deployment", func() {
+		It("should retain Deployment labels/annotations and propagate Gateway label updates to the Deployment", func() {
 			// existing labels/annotations should not be overwritten unless in conflict
 			ctrl.Log.Info("updating metadata on Deployment 2")
 			deploy := &appv1.Deployment{ObjectMeta: metav1.ObjectMeta{
@@ -3535,15 +3781,15 @@ func testManagedMode() {
 
 			_, err := ctrlutil.CreateOrUpdate(ctx, k8sClient, deploy, func() error {
 				labels := deploy.GetLabels()
-				labels["valid-deploy-label"] = "valid-deploy-label-value" // will be ertained on the deployment
+				labels["valid-deploy-label"] = "valid-deploy-label-value" // will be retained on the deployment
 				deploy.SetLabels(labels)
 
 				as := deploy.GetAnnotations()
-				as["valid-deploy-ann"] = "valid-deploy-ann-value" // will be retained on the deployment/pod
+				as["valid-deploy-ann"] = "valid-deploy-ann-value" // will be retained on the deployment
 				deploy.SetAnnotations(as)
 
 				as = deploy.Spec.Template.GetAnnotations()
-				as["valid-deploy-pod-ann"] = "valid-deploy-pod-ann-value" // will be retained on the deployment/pod
+				as["valid-deploy-pod-ann"] = "valid-deploy-pod-ann-value" // will be overwritten on the pod template
 				deploy.Spec.Template.SetAnnotations(as)
 
 				return nil
@@ -3638,9 +3884,9 @@ func testManagedMode() {
 			Expect(ok).Should(BeTrue(), "deploy label")
 			Expect(v).Should(Equal("valid-deploy-label-value"), "deploy label value")
 
-			// annotations: 1 mandatory + 1 ann from the gw + 1 ann from the deployment
+			// annotations: 1 mandatory + 1 ann from the deployment, gw annotations are not copied
 			as := deploy.GetAnnotations()
-			Expect(as).To(HaveLen(3))
+			Expect(as).To(HaveLen(2))
 
 			// mandatory
 			v, ok = as[opdefault.RelatedGatewayKey]
@@ -3648,9 +3894,8 @@ func testManagedMode() {
 			Expect(v).Should(Equal(store.GetObjectKey(gw2)), "related-gw annotation value")
 
 			// annotation from the gw
-			v, ok = as["valid-gw-ann"]
-			Expect(ok).Should(BeTrue(), "gw ann")
-			Expect(v).Should(Equal("valid-gw-ann-value"), "gw ann value")
+			_, ok = as["valid-gw-ann"]
+			Expect(ok).Should(BeFalse(), "gw ann")
 
 			// annotation from the deployment
 			v, ok = as["valid-deploy-ann"]
@@ -3691,9 +3936,9 @@ func testManagedMode() {
 			// deployment selector matches pod template
 			Expect(selector.Matches(labels.Set(labs))).Should(BeTrue())
 
-			// pod-level annotations:
+			// pod-level annotations: template metadata is operator-owned and overwritten.
 			as = deploy.Spec.Template.GetAnnotations()
-			Expect(as).To(HaveLen(2))
+			Expect(as).To(HaveLen(1))
 
 			// mandatory
 			v, ok = as[opdefault.RelatedGatewayKey]
@@ -3704,10 +3949,9 @@ func testManagedMode() {
 			_, ok = as["valid-gw-ann"]
 			Expect(ok).Should(BeFalse(), "gw ann")
 
-			// annotation from the deployment
-			v, ok = as["valid-deploy-pod-ann"]
-			Expect(ok).Should(BeTrue(), "deploy pod ann")
-			Expect(v).Should(Equal("valid-deploy-pod-ann-value"), "deploy pod ann value")
+			// annotation from the deployment should be dropped
+			_, ok = as["valid-deploy-pod-ann"]
+			Expect(ok).Should(BeFalse(), "deploy pod ann")
 		})
 
 		It("should update only Gateway 2 when Dataplane 2 changes", func() {
@@ -3859,9 +4103,6 @@ func testManagedMode() {
 			ctrl.Log.Info("deleting Service")
 			Expect(k8sClient.Delete(ctx, testSvc)).Should(Succeed())
 
-			// ctrl.Log.Info("deleting Endpoints")
-			// Expect(k8sClient.Delete(ctx, testEndpoint)).Should(Succeed())
-
 			ctrl.Log.Info("deleting Dataplane")
 			Expect(k8sClient.Delete(ctx, testDataplane)).Should(Succeed())
 		})
@@ -3887,8 +4128,10 @@ func testManagedMode() {
 			}}
 			Expect(k8sClient.Delete(ctx, gw2)).Should(Succeed())
 
-			config.EnableEndpointDiscovery = opdefault.DefaultEnableEndpointDiscovery
 			config.EnableRelayToClusterIP = opdefault.DefaultEnableRelayToClusterIP
 		})
 	})
+
+	testTCPRouteManaged()
+	testTURNRouteManaged()
 }

@@ -11,18 +11,18 @@ import (
 
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
-	stnrconfv1 "github.com/l7mp/stunner/pkg/apis/v1"
+	stnrapiv2 "github.com/l7mp/stunner/v2/pkg/apis/v2"
 
-	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/api/v1"
-	"github.com/l7mp/stunner-gateway-operator/internal/config"
-	"github.com/l7mp/stunner-gateway-operator/internal/testutils"
-	opdefault "github.com/l7mp/stunner-gateway-operator/pkg/config"
+	stnrgwv1 "github.com/l7mp/stunner-gateway-operator/v2/api/v1"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/store"
+	"github.com/l7mp/stunner-gateway-operator/v2/internal/testutils"
+	opdefault "github.com/l7mp/stunner-gateway-operator/v2/pkg/config"
 )
 
 func TestRenderAdminRender(t *testing.T) {
 	renderTester(t, []renderTestConfig{
 		{
-			name: "admin ok - legacy",
+			name: "admin ok - no dataplane",
 			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
 			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
 			gws:  []gwapiv1.Gateway{},
@@ -30,9 +30,6 @@ func TestRenderAdminRender(t *testing.T) {
 			svcs: []corev1.Service{},
 			prep: func(c *renderTestConfig) {},
 			tester: func(t *testing.T, r *renderer) {
-				dpMode := config.DataplaneMode
-				config.DataplaneMode = config.DataplaneModeLegacy
-
 				gc, err := r.getGatewayClass()
 				assert.NoError(t, err, "gw-class not found")
 				c := &RenderContext{gc: gc, log: log}
@@ -44,12 +41,10 @@ func TestRenderAdminRender(t *testing.T) {
 
 				assert.Equal(t, opdefault.DefaultStunnerdInstanceName, admin.Name, "name")
 				assert.Equal(t, testutils.TestLogLevel, admin.LogLevel, "loglevel")
-
-				config.DataplaneMode = dpMode
 			},
 		},
 		{
-			name: "admin ok - managed",
+			name: "admin ok",
 			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
 			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
 			gws:  []gwapiv1.Gateway{},
@@ -58,9 +53,6 @@ func TestRenderAdminRender(t *testing.T) {
 			dps:  []stnrgwv1.Dataplane{testutils.TestDataplane},
 			prep: func(c *renderTestConfig) {},
 			tester: func(t *testing.T, r *renderer) {
-				dpMode := config.DataplaneMode
-				config.DataplaneMode = config.DataplaneModeManaged
-
 				gc, err := r.getGatewayClass()
 				assert.NoError(t, err, "gw-class not found")
 				c := &RenderContext{gc: gc, log: log}
@@ -84,12 +76,40 @@ func TestRenderAdminRender(t *testing.T) {
 				// the admin-config validator sets the default
 				assert.Equal(t, "None", admin.OffloadEngine, "offload-engine")
 				assert.Len(t, admin.OffloadInterfaces, 0, "offload-intfs len")
-
-				config.DataplaneMode = dpMode
 			},
 		},
 		{
-			name: "admin metricsendpoint/healthcheckendpoint ok - managed",
+			name: "admin ok - relay address family is premium",
+			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
+			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
+			gws:  []gwapiv1.Gateway{testutils.TestGw},
+			rs:   []stnrgwv1.UDPRoute{},
+			svcs: []corev1.Service{},
+			dps:  []stnrgwv1.Dataplane{testutils.TestDataplane},
+			prep: func(c *renderTestConfig) {
+				gw := testutils.TestGw.DeepCopy()
+				gw.SetAnnotations(map[string]string{opdefault.RelayAddressFamilyAnnotationKey: "ipv4"})
+				c.gws = []gwapiv1.Gateway{*gw}
+			},
+			tester: func(t *testing.T, r *renderer) {
+				gc, err := r.getGatewayClass()
+				assert.NoError(t, err, "gw-class not found")
+				c := &RenderContext{gc: gc, gws: store.NewGatewayStore(), log: log}
+				c.gwConf, err = r.getGatewayConfig4Class(c)
+				assert.NoError(t, err, "gw-conf found")
+				c.dp, err = getDataplane(c)
+				assert.NoError(t, err, "dataplane found")
+				gws := r.getGateways4Class(c)
+				assert.Len(t, gws, 1, "the Gateway of the class")
+				c.gws.ResetGateways(gws)
+
+				admin, err := r.renderAdmin(c)
+				assert.NoError(t, err, "renderAdmin")
+				assert.Equal(t, "", admin.RelayAddressFamily, "the annotation is ignored")
+			},
+		},
+		{
+			name: "admin metricsendpoint/healthcheckendpoint ok",
 			cls:  []gwapiv1.GatewayClass{testutils.TestGwClass},
 			cfs:  []stnrgwv1.GatewayConfig{testutils.TestGwConfig},
 			gws:  []gwapiv1.Gateway{},
@@ -102,14 +122,11 @@ func TestRenderAdminRender(t *testing.T) {
 				c.cfs = []stnrgwv1.GatewayConfig{*w}
 
 				dp := testutils.TestDataplane.DeepCopy()
-				dp.Spec.EnableMetricsEnpoint = true
+				dp.Spec.EnableMetricsEndpoint = true
 				dp.Spec.DisableHealthCheck = true
 				c.dps = []stnrgwv1.Dataplane{*dp}
 			},
 			tester: func(t *testing.T, r *renderer) {
-				dpMode := config.DataplaneMode
-				config.DataplaneMode = config.DataplaneModeManaged
-
 				gc, err := r.getGatewayClass()
 				assert.NoError(t, err, "gw-class not found")
 				c := &RenderContext{gc: gc, log: log}
@@ -122,11 +139,9 @@ func TestRenderAdminRender(t *testing.T) {
 				assert.NoError(t, err, "renderAdmin")
 
 				assert.Equal(t, opdefault.DefaultStunnerdInstanceName, admin.Name, "name")
-				assert.Equal(t, stnrconfv1.DefaultLogLevel, admin.LogLevel, "loglevel")
+				assert.Equal(t, stnrapiv2.DefaultLogLevel, admin.LogLevel, "loglevel")
 				assert.Equal(t, opdefault.DefaultMetricsEndpoint, admin.MetricsEndpoint, "Metrics_endpoint")
 				assert.Equal(t, "", *admin.HealthCheckEndpoint, "health-check default on")
-
-				config.DataplaneMode = dpMode
 			},
 		},
 		{
@@ -144,9 +159,6 @@ func TestRenderAdminRender(t *testing.T) {
 				c.dps = []stnrgwv1.Dataplane{*dp}
 			},
 			tester: func(t *testing.T, r *renderer) {
-				dpMode := config.DataplaneMode
-				config.DataplaneMode = config.DataplaneModeManaged
-
 				gc, err := r.getGatewayClass()
 				assert.NoError(t, err, "gw-class not found")
 				c := &RenderContext{gc: gc, log: log}
@@ -164,8 +176,6 @@ func TestRenderAdminRender(t *testing.T) {
 				assert.Len(t, admin.OffloadInterfaces, 2, "offload-intfs len")
 				assert.Contains(t, admin.OffloadInterfaces, "lo", "offload-intfs lo")
 				assert.Contains(t, admin.OffloadInterfaces, "eth0", "offload-intfs eth0")
-
-				config.DataplaneMode = dpMode
 			},
 		},
 	})

@@ -19,13 +19,14 @@ package v1
 import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// Hub marks Dataplane.v1 as a conversion hub.
-func (*Dataplane) Hub() {}
-
 func init() {
-	SchemeBuilder.Register(&Dataplane{}, &DataplaneList{})
+	SchemeBuilder.Register(func(scheme *runtime.Scheme) error {
+		scheme.AddKnownTypes(GroupVersion, &Dataplane{}, &DataplaneList{})
+		return nil
+	})
 }
 
 type DataplaneResourceType string
@@ -166,6 +167,13 @@ type DataplaneSpec struct {
 	// +optional
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
+	// PriorityClassName is the PriorityClass of the stunnerd pods, so that they are not among the
+	// first evicted or preempted under capacity pressure. The PriorityClass must exist: a pod
+	// naming a missing one is rejected at admission.
+	//
+	// +optional
+	PriorityClassName string `json:"priorityClassName,omitempty"`
+
 	// TopologySpreadConstraints describes how stunnerd pods ought to spread across topology
 	// domains.
 	//
@@ -179,12 +187,12 @@ type DataplaneSpec struct {
 	// +optional
 	DisableHealthCheck bool `json:"disableHealthCheck,omitempty"`
 
-	// EnableMetricsEnpoint can be used to enable metrics scraping (Prometheus). If enabled, a
+	// EnableMetricsEndpoint can be used to enable metrics scraping (Prometheus). If enabled, a
 	// metrics endpoint will be available at http://0.0.0.0:8080 at all dataplane pods. Default
 	// is no metrics collection.
 	//
 	// +optional
-	EnableMetricsEnpoint bool `json:"enableMetricsEndpoint,omitempty"`
+	EnableMetricsEndpoint bool `json:"enableMetricsEndpoint,omitempty"`
 
 	// OffloadEngine defines the dataplane offload mode, either "None", "XDP", "TC", or
 	// "Auto". Set to "Auto" to let STUNner find the optimal offload mode. Default is "None".
@@ -203,7 +211,7 @@ type DataplaneSpec struct {
 
 // +kubebuilder:object:root=true
 
-// DataplaneList holds a list of static services.
+// DataplaneList holds a list of Dataplanes.
 type DataplaneList struct {
 	metav1.TypeMeta `json:",inline"`
 	// +optional

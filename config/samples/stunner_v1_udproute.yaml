@@ -1,0 +1,15 @@
+apiVersion: stunner.l7mp.io/v1
+kind: UDPRoute
+metadata:
+  name: udproute-sample
+  namespace: stunner
+spec:
+  parentRefs:
+    - name: gateway-sample
+      sectionName: sample-listener-udp
+    - name: gateway-sample
+      sectionName: sample-listener-tcp
+  rules:
+    - backendRefs:
+        - name: udp-echo
+          namespace: stunner
